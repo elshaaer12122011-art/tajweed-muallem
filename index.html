@@ -59,8 +59,10 @@
     try{
       speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(text);
-      u.lang = "ar-SA"; u.rate = 0.95;
-      const v = speechSynthesis.getVoices().find(v => v.lang && v.lang.startsWith("ar"));
+      u.lang = "ar-EG"; u.rate = 0.95;
+      const vs = speechSynthesis.getVoices();
+      const v = vs.find(v => v.lang && v.lang.replace("_", "-") === "ar-EG")
+             || vs.find(v => v.lang && v.lang.startsWith("ar"));
       if (v) u.voice = v;
       speechSynthesis.speak(u);
     }catch(e){}
@@ -133,19 +135,19 @@
     if (bad.length){
       stopLive();
       const shown = final ? ws : ws.slice(0, last + 1);
-      showResult(j, shown, "قف، فيه غلطة", false);
-      const msg = bad.map(w => `في كلمة ${w.word}: ` +
-        ([...w.notes, ...w.madd].join("، ") || "راجع النطق")).join(". ");
-      $("status").textContent = "صحّح وابدأ الآية من أولها";
-      say("قف. " + msg + ". أعد الآية.");
+      showResult(j, shown, "استنى، فيه غلطة", false);
+      const msg = bad.map(w => `بص في كلمة ${w.word}، ` +
+        ([...w.notes, ...w.madd].join("، ") || "النطق فيها مش مظبوط")).join(". وكمان ");
+      $("status").textContent = "ظبّطها وعيد الآية من الأول";
+      say("استنى يا حبيبي. " + msg + ". يلا عيد الآية تاني من الأول.");
       return;
     }
     const complete = last === ws.length - 1;
     if (complete || final){
       if (complete){
-        showResult(j, ws, "أحسنت، الآية صحيحة", true);
+        showResult(j, ws, "برافو، الآية مظبوطة", true);
         if (live) nextAyahLive();
-        else { $("status").textContent = "أحسنت"; say("أحسنت، القراءة صحيحة."); }
+        else { $("status").textContent = "برافو عليك"; say("برافو عليك، كده مظبوط. كمّل."); }
       } else {
         showResult(j, ws, "الآية مش كاملة", false);
         $("status").textContent = "كمّل الآية لآخرها";
@@ -176,7 +178,7 @@
     $("aya").value = +$("aya").value + 1;
     const ok = await loadAyah();
     if (!ok){ stopLive(); $("status").textContent = "خلصت السورة، ما شاء الله"; return; }
-    $("status").textContent = "أحسنت، كمّل الآية اللي بعدها";
+    $("status").textContent = "برافو عليك، كمّل الآية اللي بعدها";
     if (live) newRecorder();
   }
 
