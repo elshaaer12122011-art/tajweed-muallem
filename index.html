@@ -20,6 +20,7 @@
   .w.ok{color:var(--g)} .w.bad{color:var(--r)} .w.warn{color:#e65100}
   .tip{display:block;font-size:14px;font-weight:400;line-height:1.5;opacity:.85}
   .w.ok .tip{color:var(--ink)}
+  .w.focus{background:#ffecb3;color:#b71c1c;border-radius:8px;padding:0 6px;outline:3px solid #ff9800}
   #rec{display:block;width:120px;height:120px;margin:10px auto;border-radius:50%;border:0;
        background:var(--g);color:#fff;font-size:18px;font-weight:700;cursor:pointer}
   #rec.on{background:var(--r);animation:p 1s infinite}
@@ -106,6 +107,61 @@
     box.appendChild(det);
   }
 
+  // ---------- أسلوب الشيخ ----------
+  const pick = a => a[Math.floor(Math.random() * a.length)];
+  const OPENERS = ["استنى يا حبيبي.", "لأ لأ، استنى.", "معلش، ركّز معايا.", "استنى، خلينا نرجع."];
+  const AGAIN = ["يلا عيد الآية من الأول.", "عيدها تاني كده.", "يلا من أول الآية."];
+
+  function tip(w){
+    const t = [...w.notes, ...w.madd].join(" ");
+    if (!w.ok && !t) return "الكلمة دي مش مظبوطة.";
+    if (/إقلاب|اقلاب/.test(t)) return "هنا فيه إقلاب، النون بتتقلب ميم مع الغنة.";
+    if (/إخفاء|اخفاء/.test(t)) return "هنا فيه إخفاء، متظهرش النون.";
+    if (/إدغام|ادغام/.test(t)) return "هنا فيه إدغام، دخّل الحرف في اللي بعده.";
+    if (/إظهار|اظهار/.test(t)) return "هنا إظهار، وضّح النون كويس.";
+    if (/غن/.test(t)) return "الغنة مش باينة، طلّعها حركتين.";
+    if (/قلقل/.test(t)) return "لازم تقلقل الحرف هنا.";
+    if (/مد|حرك/.test(t)) return "المد هنا مش مظبوط، خد بالك من طوله.";
+    if (/وقف/.test(t)) return "الوقف هنا مش مظبوط.";
+    return "فيه حاجة في نطق الكلمة دي.";
+  }
+
+  function speak(text){
+    return new Promise(res => {
+      try{
+        speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = "ar-EG"; u.rate = 0.9;
+        const vs = speechSynthesis.getVoices();
+        const v = vs.find(v => v.lang && v.lang.replace("_", "-") === "ar-EG")
+               || vs.find(v => v.lang && v.lang.startsWith("ar"));
+        if (v) u.voice = v;
+        u.onend = res; u.onerror = res;
+        speechSynthesis.speak(u);
+        setTimeout(res, 9000);
+      }catch(e){ res(); }
+    });
+  }
+
+  // الكلمة بصوت قارئ حقيقي (تسجيلات كلمة بكلمة من quran.com)
+  function playWord(sura, aya, n){
+    return new Promise(res => {
+      const p = x => String(x).padStart(3, "0");
+      const a = new Audio(`https://audio.qurancdn.com/wbw/${p(sura)}_${p(aya)}_${p(n)}.mp3`);
+      a.onended = res; a.onerror = res;
+      a.play().catch(res);
+      setTimeout(res, 6000);
+    });
+  }
+
+  async function correct(w, idx){
+    await speak(pick(OPENERS) + " " + tip(w) + " اسمعها كده.");
+    await playWord(+$("sura").value, +$("aya").value, idx + 1);
+    await new Promise(r => setTimeout(r, 400));
+    await playWord(+$("sura").value, +$("aya").value, idx + 1);
+    await speak(pick(AGAIN));
+  }
+
   function newRecorder(){
     chunks = [];
     rec = new MediaRecorder(stream);
@@ -135,11 +191,12 @@
     if (bad.length){
       stopLive();
       const shown = final ? ws : ws.slice(0, last + 1);
+      const first = bad[0], idx = ws.indexOf(first);
       showResult(j, shown, "استنى، فيه غلطة", false);
-      const msg = bad.map(w => `بص في كلمة ${w.word}، ` +
-        ([...w.notes, ...w.madd].join("، ") || "النطق فيها مش مظبوط")).join(". وكمان ");
+      const span = $("result").querySelectorAll(".w")[idx];
+      if (span) span.classList.add("focus");
       $("status").textContent = "ظبّطها وعيد الآية من الأول";
-      say("استنى يا حبيبي. " + msg + ". يلا عيد الآية تاني من الأول.");
+      correct(first, idx);
       return;
     }
     const complete = last === ws.length - 1;
