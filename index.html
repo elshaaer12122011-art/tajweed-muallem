@@ -109,21 +109,64 @@
 
   // ---------- أسلوب الشيخ ----------
   const pick = a => a[Math.floor(Math.random() * a.length)];
-  const OPENERS = ["استنى يا حبيبي.", "لأ لأ، استنى.", "معلش، ركّز معايا.", "استنى، خلينا نرجع."];
-  const AGAIN = ["يلا عيد الآية من الأول.", "عيدها تاني كده.", "يلا من أول الآية."];
+  // كل جملة ليها ملف صوت مسجّل (من صفحة /record)، ولو مش موجود يتقال بصوت جوجل
+  const LINES = {
+    v_open1: "استنى يا حبيبي.", v_open2: "لأ لأ، استنى.",
+    v_open3: "معلش، ركّز معايا.", v_open4: "استنى، خلينا نرجع.",
+    v_madd: "المد هنا مش مظبوط، خد بالك من طوله.",
+    v_ghunna: "الغنة مش باينة، طلّعها حركتين.",
+    v_ikhfa: "هنا فيه إخفاء، متظهرش النون.",
+    v_idgham: "هنا فيه إدغام، دخّل الحرف في اللي بعده.",
+    v_iqlab: "هنا فيه إقلاب، النون بتتقلب ميم مع الغنة.",
+    v_izhar: "هنا إظهار، وضّح النون كويس.",
+    v_qalqala: "لازم تقلقل الحرف هنا.",
+    v_waqf: "الوقف هنا مش مظبوط.",
+    v_word: "الكلمة دي مش مظبوطة.",
+    v_general: "فيه حاجة في نطق الكلمة دي.",
+    v_listen: "اسمعها كده.",
+    v_again1: "يلا عيد الآية من الأول.", v_again2: "عيدها تاني كده.", v_again3: "يلا من أول الآية.",
+    v_good1: "برافو عليك، كده مظبوط. كمّل.", v_good2: "ما شاء الله عليك، كمّل.",
+    v_surah_done: "ما شاء الله، خلّصت السورة. ربنا يباركلك.",
+  };
+  const OPENERS = ["v_open1", "v_open2", "v_open3", "v_open4"];
+  const AGAIN = ["v_again1", "v_again2", "v_again3"];
+  const GOOD = ["v_good1", "v_good2"];
 
   function tip(w){
     const t = [...w.notes, ...w.madd].join(" ");
-    if (!w.ok && !t) return "الكلمة دي مش مظبوطة.";
-    if (/إقلاب|اقلاب/.test(t)) return "هنا فيه إقلاب، النون بتتقلب ميم مع الغنة.";
-    if (/إخفاء|اخفاء/.test(t)) return "هنا فيه إخفاء، متظهرش النون.";
-    if (/إدغام|ادغام/.test(t)) return "هنا فيه إدغام، دخّل الحرف في اللي بعده.";
-    if (/إظهار|اظهار/.test(t)) return "هنا إظهار، وضّح النون كويس.";
-    if (/غن/.test(t)) return "الغنة مش باينة، طلّعها حركتين.";
-    if (/قلقل/.test(t)) return "لازم تقلقل الحرف هنا.";
-    if (/مد|حرك/.test(t)) return "المد هنا مش مظبوط، خد بالك من طوله.";
-    if (/وقف/.test(t)) return "الوقف هنا مش مظبوط.";
-    return "فيه حاجة في نطق الكلمة دي.";
+    if (!w.ok && !t) return "v_word";
+    if (/إقلاب|اقلاب/.test(t)) return "v_iqlab";
+    if (/إخفاء|اخفاء/.test(t)) return "v_ikhfa";
+    if (/إدغام|ادغام/.test(t)) return "v_idgham";
+    if (/إظهار|اظهار/.test(t)) return "v_izhar";
+    if (/غن/.test(t)) return "v_ghunna";
+    if (/قلقل/.test(t)) return "v_qalqala";
+    if (/مد|حرك/.test(t)) return "v_madd";
+    if (/وقف/.test(t)) return "v_waqf";
+    return "v_general";
+  }
+
+  function playUrl(url){
+    return new Promise((res, rej) => {
+      const a = new Audio(url);
+      let done = false;
+      const end = ok => { if (!done){ done = true; ok ? res() : rej(); } };
+      a.onended = () => end(true);
+      a.onerror = () => end(false);
+      a.play().catch(() => end(false));
+      setTimeout(() => end(true), 12000);
+    });
+  }
+
+  const missing = new Set();
+  async function line(key){
+    if (!missing.has(key)){
+      for (const ext of ["webm", "m4a", "mp3", "ogg"]){
+        try{ await playUrl(`/v/${key}.${ext}`); return; }catch(e){}
+      }
+      missing.add(key);
+    }
+    await speak(LINES[key]);
   }
 
   function speak(text){
@@ -155,11 +198,13 @@
   }
 
   async function correct(w, idx){
-    await speak(pick(OPENERS) + " " + tip(w) + " اسمعها كده.");
+    await line(pick(OPENERS));
+    await line(tip(w));
+    await line("v_listen");
     await playWord(+$("sura").value, +$("aya").value, idx + 1);
     await new Promise(r => setTimeout(r, 400));
     await playWord(+$("sura").value, +$("aya").value, idx + 1);
-    await speak(pick(AGAIN));
+    await line(pick(AGAIN));
   }
 
   function newRecorder(){
@@ -204,7 +249,7 @@
       if (complete){
         showResult(j, ws, "برافو، الآية مظبوطة", true);
         if (live) nextAyahLive();
-        else { $("status").textContent = "برافو عليك"; say("برافو عليك، كده مظبوط. كمّل."); }
+        else { $("status").textContent = "برافو عليك"; line(pick(GOOD)); }
       } else {
         showResult(j, ws, "الآية مش كاملة", false);
         $("status").textContent = "كمّل الآية لآخرها";
@@ -234,7 +279,10 @@
     try{ rec.ondataavailable = null; rec.stop(); }catch(e){}
     $("aya").value = +$("aya").value + 1;
     const ok = await loadAyah();
-    if (!ok){ stopLive(); $("status").textContent = "خلصت السورة، ما شاء الله"; return; }
+    if (!ok){
+      stopLive(); $("aya").value = +$("aya").value - 1; loadAyah();
+      $("status").textContent = "خلّصت السورة، ما شاء الله"; line("v_surah_done"); return;
+    }
     $("status").textContent = "برافو عليك، كمّل الآية اللي بعدها";
     if (live) newRecorder();
   }

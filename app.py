@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,22 @@ def to_wav16k(path):
 @app.get("/")
 def home():
     return FileResponse(os.path.join(APP_DIR, "index.html"))
+
+
+VOICE_RE = re.compile(r"^v_[a-z0-9_]+\.(webm|m4a|mp3|ogg|wav|aac)$")
+
+
+@app.get("/record")
+def record_page():
+    return FileResponse(os.path.join(APP_DIR, "record.html"))
+
+
+@app.get("/v/{name}")
+def voice(name: str):
+    path = os.path.join(APP_DIR, name)
+    if not VOICE_RE.match(name) or not os.path.isfile(path):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return FileResponse(path)
 
 
 @app.get("/health")
