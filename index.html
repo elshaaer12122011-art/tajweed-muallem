@@ -17,8 +17,9 @@
   .card{background:var(--card);border-radius:14px;padding:16px;margin:14px 0;box-shadow:0 1px 4px #0002}
   .ayah{font-size:28px;line-height:2.2;text-align:center}
   .w{display:inline-block;margin:0 5px;font-weight:700;vertical-align:top}
-  .w.ok{color:var(--g)} .w.bad{color:var(--r)}
-  .tip{display:block;font-size:14px;font-weight:400;line-height:1.5;color:var(--r)}
+  .w.ok{color:var(--g)} .w.bad{color:var(--r)} .w.warn{color:#e65100}
+  .tip{display:block;font-size:14px;font-weight:400;line-height:1.5;opacity:.85}
+  .w.ok .tip{color:var(--ink)}
   #rec{display:block;width:120px;height:120px;margin:10px auto;border-radius:50%;border:0;
        background:var(--g);color:#fff;font-size:18px;font-weight:700;cursor:pointer}
   #rec.on{background:var(--r);animation:p 1s infinite}
@@ -38,8 +39,8 @@
     <label>رقم الآية<input id="aya" type="number" min="1" value="1"></label>
   </div>
   <div class="card ayah" id="ayah">...</div>
-  <button id="rec">اضغط واقرأ</button>
-  <div id="status">اضغط على الزرار، واقرأ الآية، واضغط تاني لما تخلص</div>
+  <button id="rec">ابدأ</button>
+  <div id="status">دوس ابدأ واقرأ براحتك، وهوقفك لو فيه غلطة</div>
   <div class="card ayah" id="result" hidden></div>
   <div class="btns">
     <button id="again">أعد الآية</button>
@@ -50,7 +51,9 @@
 <script>
 {
   const $ = id => document.getElementById(id);
-  let rec = null, chunks = [];
+  const TICK_MS = 3000, MAX_SEC = 28;
+  let stream = null, rec = null, chunks = [], timer = null;
+  let live = false, busy = false, started = 0;
 
   function say(text){
     try{
@@ -70,73 +73,153 @@
       const r = await fetch(`/ayah?sura=${+$("sura").value}&aya=${+$("aya").value}`);
       const j = await r.json();
       $("ayah").textContent = j.words ? j.words.join(" ") : j.error;
-    }catch(e){ $("ayah").textContent = "السيرفر لسه بيصحى، استنى دقيقة وجرّب تاني"; }
+      return !!j.words;
+    }catch(e){ $("ayah").textContent = "السيرفر لسه بيصحى، استنى دقيقة وجرّب تاني"; return false; }
   }
 
-  function showResult(j){
+  function showResult(j, words, title, good){
     const box = $("result"); box.innerHTML = ""; box.hidden = false;
     const head = document.createElement("div");
     head.style.cssText = "font-size:18px;margin-bottom:6px";
-    head.textContent = j.ok ? "أحسنت، القراءة صحيحة" : `فيه ${j.wrong} كلمة محتاجة تصحيح`;
-    head.style.color = j.ok ? "var(--g)" : "var(--r)";
+    head.textContent = title;
+    head.style.color = good ? "var(--g)" : "var(--r)";
     box.appendChild(head);
-    for (const w of j.words){
+    for (const w of words){
       const s = document.createElement("span");
-      s.className = "w " + (w.ok ? "ok" : "bad");
+      s.className = "w " + (!w.ok ? "bad" : w.notes.length ? "warn" : "ok");
       s.textContent = w.word;
-      if (!w.ok){
-        for (const t of [...w.notes, ...w.madd]){
-          const d = document.createElement("span"); d.className = "tip"; d.textContent = t; s.appendChild(d);
-        }
+      for (const t of [...w.notes, ...w.madd]){
+        const d = document.createElement("span"); d.className = "tip"; d.textContent = t; s.appendChild(d);
       }
       box.appendChild(s);
     }
+    const det = document.createElement("details");
+    det.style.cssText = "font-size:13px;text-align:left;margin-top:10px";
+    const sum = document.createElement("summary");
+    sum.textContent = "تفاصيل للمطوّر (صوّرها وابعتها)";
+    sum.style.textAlign = "right";
+    const pre = document.createElement("pre");
+    pre.textContent = "heard: " + j.heard + "\n\n" + JSON.stringify(j.words.map(w => w.raw), null, 1);
+    det.append(sum, pre);
+    box.appendChild(det);
   }
 
-  async function send(blob){
-    $("status").textContent = "بيصحح...";
+  function newRecorder(){
+    chunks = [];
+    rec = new MediaRecorder(stream);
+    rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    rec.start(1000);
+    started = Date.now();
+  }
+
+  async function post(blob){
     const fd = new FormData();
     fd.append("audio", blob, "rec.webm");
     fd.append("sura", +$("sura").value);
     fd.append("aya", +$("aya").value);
-    try{
-      const r = await fetch("/check", {method:"POST", body:fd});
-      const j = await r.json();
-      if (j.error){ $("status").textContent = j.error; $("err").textContent = j.details || ""; return; }
-      showResult(j);
-      $("status").textContent = j.ok ? "أحسنت" : "أعد الآية";
-      say(j.say);
-    }catch(e){
-      $("status").textContent = "مفيش رد من السيرفر، ممكن يكون نايم. استنى دقيقة وجرّب تاني";
+    const r = await fetch("/check", {method:"POST", body:fd});
+    return r.json();
+  }
+
+  // final=true: الآية خلصت، احكم على كل الكلمات
+  // final=false: لسه بيقرأ، احكم بس على الكلمات اللي قبل آخر كلمة اتسمعت
+  function judge(j, final){
+    const ws = j.words;
+    let last = -1;
+    ws.forEach((w, i) => { if (w.ok) last = i; });
+    const upto = final ? ws.length : Math.max(0, last);
+    const bad = ws.slice(0, upto).filter(w => !w.ok || w.notes.length);
+
+    if (bad.length){
+      stopLive();
+      const shown = final ? ws : ws.slice(0, last + 1);
+      showResult(j, shown, "قف، فيه غلطة", false);
+      const msg = bad.map(w => `في كلمة ${w.word}: ` +
+        ([...w.notes, ...w.madd].join("، ") || "راجع النطق")).join(". ");
+      $("status").textContent = "صحّح وابدأ الآية من أولها";
+      say("قف. " + msg + ". أعد الآية.");
+      return;
+    }
+    const complete = last === ws.length - 1;
+    if (complete || final){
+      if (complete){
+        showResult(j, ws, "أحسنت، الآية صحيحة", true);
+        if (live) nextAyahLive();
+        else { $("status").textContent = "أحسنت"; say("أحسنت، القراءة صحيحة."); }
+      } else {
+        showResult(j, ws, "الآية مش كاملة", false);
+        $("status").textContent = "كمّل الآية لآخرها";
+      }
     }
   }
 
-  $("rec").addEventListener("click", async () => {
-    if (rec && rec.state === "recording"){ rec.stop(); return; }
-    try{
-      const stream = await navigator.mediaDevices.getUserMedia({audio:true});
-      chunks = [];
-      rec = new MediaRecorder(stream);
-      rec.ondataavailable = e => e.data.size && chunks.push(e.data);
-      rec.onstop = () => {
-        stream.getTracks().forEach(t => t.stop());
-        $("rec").classList.remove("on"); $("rec").textContent = "اضغط واقرأ";
-        send(new Blob(chunks, {type: rec.mimeType || "audio/webm"}));
-      };
-      rec.start();
-      speechSynthesis.cancel();
-      $("rec").classList.add("on"); $("rec").textContent = "خلصت";
-      $("status").textContent = "بيسمعك... اقرأ الآية";
-    }catch(e){
-      $("status").textContent = "لازم تسمح للصفحة تستخدم المايك";
+  async function tick(){
+    if (!live || busy || chunks.length < 2) return;
+    if ((Date.now() - started) / 1000 > MAX_SEC){
+      stopLive();
+      $("status").textContent = "الآية طويلة أوي على الموديل، اقرأها على أجزاء";
+      return;
     }
-  });
+    busy = true;
+    try{
+      const j = await post(new Blob(chunks, {type: rec.mimeType || "audio/webm"}));
+      if (!live) return;
+      if (j.error){ $("err").textContent = j.details || j.error; return; }
+      judge(j, false);
+    }catch(e){
+      $("status").textContent = "مفيش رد من السيرفر، ممكن يكون نايم. استنى دقيقة";
+    }finally{ busy = false; }
+  }
 
-  $("again").addEventListener("click", loadAyah);
-  $("next").addEventListener("click", () => { $("aya").value = +$("aya").value + 1; loadAyah(); });
-  $("sura").addEventListener("change", () => { $("aya").value = 1; loadAyah(); });
-  $("aya").addEventListener("change", loadAyah);
-  speechSynthesis && speechSynthesis.getVoices();
+  async function nextAyahLive(){
+    try{ rec.ondataavailable = null; rec.stop(); }catch(e){}
+    $("aya").value = +$("aya").value + 1;
+    const ok = await loadAyah();
+    if (!ok){ stopLive(); $("status").textContent = "خلصت السورة، ما شاء الله"; return; }
+    $("status").textContent = "أحسنت، كمّل الآية اللي بعدها";
+    if (live) newRecorder();
+  }
+
+  async function startLive(){
+    try{
+      stream = await navigator.mediaDevices.getUserMedia({audio:true});
+    }catch(e){ $("status").textContent = "لازم تسمح للصفحة تستخدم المايك"; return; }
+    speechSynthesis.cancel();
+    live = true; busy = false;
+    $("result").hidden = true; $("err").textContent = "";
+    newRecorder();
+    timer = setInterval(tick, TICK_MS);
+    $("rec").classList.add("on"); $("rec").textContent = "إيقاف";
+    $("status").textContent = "بيسمعك... اقرأ";
+  }
+
+  function stopLive(){
+    live = false;
+    clearInterval(timer);
+    try{ if (rec && rec.state !== "inactive"){ rec.ondataavailable = null; rec.stop(); } }catch(e){}
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    $("rec").classList.remove("on"); $("rec").textContent = "ابدأ";
+  }
+
+  // لما توقف بنفسك: راجع آخر تسجيل كامل
+  async function manualStop(){
+    const blob = new Blob(chunks, {type: (rec && rec.mimeType) || "audio/webm"});
+    stopLive();
+    if (blob.size < 2000) return;
+    $("status").textContent = "بيصحح...";
+    try{
+      const j = await post(blob);
+      if (j.error){ $("status").textContent = j.error; $("err").textContent = j.details || ""; return; }
+      judge(j, true);
+    }catch(e){ $("status").textContent = "مفيش رد من السيرفر"; }
+  }
+
+  $("rec").addEventListener("click", () => live ? manualStop() : startLive());
+  $("again").addEventListener("click", () => { stopLive(); loadAyah(); });
+  $("next").addEventListener("click", () => { stopLive(); $("aya").value = +$("aya").value + 1; loadAyah(); });
+  $("sura").addEventListener("change", () => { stopLive(); $("aya").value = 1; loadAyah(); });
+  $("aya").addEventListener("change", () => { stopLive(); loadAyah(); });
+  try{ speechSynthesis.getVoices(); }catch(e){}
   loadAyah();
 }
 </script>

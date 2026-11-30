@@ -1,6 +1,7 @@
 # المعلّم - سيرفر تصحيح التجويد (نسخة Render المجانية)
 # الموديل: HisnLabs/tajweed-v2 (Apache-2.0)
 
+import json
 import os
 import subprocess
 import sys
@@ -90,14 +91,19 @@ async def check(audio: UploadFile = File(...), sura: int = Form(...), aya: int =
             ok = bool(w.get("ok", True))
             madd = [f'{tr(m.get("name"))}: {m.get("heard", "")}' for m in w.get("madd", [])]
             notes = [tr(n.get("msg")) for n in w.get("notes", [])]
-            data.append({"word": word, "ok": ok, "madd": madd, "notes": notes})
-            if not ok:
+            raw = json.loads(json.dumps(w, default=str, ensure_ascii=False))
+            data.append({"word": word, "ok": ok, "madd": madd, "notes": notes, "raw": raw})
+            if not ok or notes:
                 spoken.append(f"في كلمة {word}: " + "، ".join(notes or madd or ["راجع النطق"]))
 
         wrong = sum(1 for d in data if not d["ok"])
-        say = ("أحسنت، القراءة صحيحة." if wrong == 0
-               else "أعد الآية. " + ". ".join(spoken))
-        return {"sura": sura, "aya": aya, "ok": wrong == 0, "wrong": wrong,
+        tajweed = sum(1 for d in data if d["ok"] and d["notes"])
+        if wrong == 0 and tajweed == 0:
+            say = "أحسنت، القراءة صحيحة."
+        else:
+            say = "أعد الآية. " + ". ".join(spoken)
+        return {"sura": sura, "aya": aya, "ok": wrong == 0 and tajweed == 0,
+                "wrong": wrong, "tajweed": tajweed,
                 "words": data, "say": say, "heard": str(heard)}
     except Exception as e:
         err = "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]
