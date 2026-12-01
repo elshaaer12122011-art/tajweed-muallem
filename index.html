@@ -225,7 +225,7 @@
   const missing = new Set();
   async function line(key){
     if (!missing.has(key)){
-      for (const ext of ["webm", "m4a", "mp3", "ogg"]){
+      for (const ext of ["wav", "webm", "m4a", "mp3", "ogg"]){
         try{ await playUrl(`/v/${key}.${ext}`); return; }catch(e){}
       }
       missing.add(key);

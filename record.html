@@ -25,13 +25,27 @@
   .b [disabled],.b a.off{opacity:.35;pointer-events:none}
   .done .t::after{content:"  ✓";color:var(--g)}
   #count{font-weight:700}
+  .fx{position:sticky;top:0;z-index:2;background:var(--bg);padding:8px 0}
+  .fxl{font-size:14px;opacity:.8}
+  .fxb{display:flex;gap:8px}
+  .fxb button{flex:1;min-height:44px;font-size:16px;border-radius:10px;border:2px solid var(--g);
+       background:var(--card);color:var(--ink)}
+  .fxb button.sel{background:var(--g);color:#fff}
 </style>
 </head>
 <body>
 <main>
   <h1>تسجيل صوت الشيخ</h1>
-  <p class="hint">سجّل كل جملة بالفصحى، بصوت هادئ وواضح، كأنك تكلّم طالبًا أمامك. اسمعها، ولو عجبتك دوس <b>حمّل</b>. ولما تخلص، ارفع كل الملفات اللي اتحمّلت على GitHub.
+  <p class="hint">سجّل كل جملة بالفصحى، بصوت هادئ وواضح، والموبايل على بُعد شبر من بُقّك. اختار طابع الصوت، وقارن <b>الأصلي</b> و<b>المحسّن</b>، ولو عجبك دوس <b>حمّل</b>. ولما تخلص، ارفع كل الملفات اللي اتحمّلت على GitHub.
   سجّلت: <span id="count">0</span> من <span id="total"></span></p>
+  <div class="fx">
+    <div class="fxl">طابع الصوت:</div>
+    <div class="fxb" id="fx">
+      <button data-p="clean">صافي</button>
+      <button data-p="warm" class="sel">دافئ</button>
+      <button data-p="masjid">مسجد</button>
+    </div>
+  </div>
   <div id="list"></div>
 </main>
 <script>
@@ -72,6 +86,95 @@
 
   const list = document.getElementById("list");
   let total = 0, recorded = new Set(), active = null;
+  let preset = "warm";
+  const rebuilders = [];
+
+  // ---------- تحسين الصوت ----------
+  let _ctx = null;
+  const ctx = () => _ctx || (_ctx = new (window.AudioContext || window.webkitAudioContext)());
+
+  const PRESETS = {
+    clean:  {low: 1.5, presence: 2,   air: 1,   verb: 0,   wet: 0},
+    warm:   {low: 4,   presence: 2.5, air: 1.5, verb: 0.9, wet: 0.14},
+    masjid: {low: 3,   presence: 2,   air: 1,   verb: 2.6, wet: 0.30},
+  };
+
+  // قص السكوت من أول وآخر التسجيل
+  function trim(b){
+    const d = b.getChannelData(0), th = 0.02, pad = Math.floor(b.sampleRate * 0.12);
+    let a = 0, z = d.length - 1;
+    while (a < d.length && Math.abs(d[a]) < th) a++;
+    while (z > a && Math.abs(d[z]) < th) z--;
+    a = Math.max(0, a - pad); z = Math.min(d.length - 1, z + pad);
+    return d.slice(a, z + 1);
+  }
+
+  // صدى صناعي (impulse response)
+  function impulse(c, sec){
+    const n = Math.floor(c.sampleRate * sec), ir = c.createBuffer(2, n, c.sampleRate);
+    for (let ch = 0; ch < 2; ch++){
+      const d = ir.getChannelData(ch);
+      for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 3.2);
+    }
+    return ir;
+  }
+
+  async function enhance(buf, name){
+    const P = PRESETS[name], data = trim(buf);
+    const sr = 32000, tail = P.verb ? P.verb : 0.1;
+    const len = Math.ceil(data.length / buf.sampleRate * sr + tail * sr);
+    const oc = new OfflineAudioContext(1, len, sr);
+    const srcBuf = oc.createBuffer(1, data.length, buf.sampleRate);
+    srcBuf.copyToChannel(data, 0);
+    const src = oc.createBufferSource(); src.buffer = srcBuf;
+
+    const hp = oc.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 85;
+    const mud = oc.createBiquadFilter(); mud.type = "peaking"; mud.frequency.value = 350; mud.Q.value = 1; mud.gain.value = -2;
+    const low = oc.createBiquadFilter(); low.type = "lowshelf"; low.frequency.value = 180; low.gain.value = P.low;
+    const pres = oc.createBiquadFilter(); pres.type = "peaking"; pres.frequency.value = 3200; pres.Q.value = 0.9; pres.gain.value = P.presence;
+    const harsh = oc.createBiquadFilter(); harsh.type = "peaking"; harsh.frequency.value = 6500; harsh.Q.value = 2; harsh.gain.value = -2.5;
+    const air = oc.createBiquadFilter(); air.type = "highshelf"; air.frequency.value = 10000; air.gain.value = P.air;
+    const comp = oc.createDynamicsCompressor();
+    comp.threshold.value = -24; comp.ratio.value = 3.5; comp.knee.value = 8;
+    comp.attack.value = 0.004; comp.release.value = 0.18;
+
+    src.connect(hp); hp.connect(mud); mud.connect(low); low.connect(pres);
+    pres.connect(harsh); harsh.connect(air); air.connect(comp);
+
+    const dry = oc.createGain(); dry.gain.value = 1;
+    comp.connect(dry); dry.connect(oc.destination);
+    if (P.verb){
+      const conv = oc.createConvolver(); conv.buffer = impulse(oc, P.verb);
+      const pre = oc.createDelay(); pre.delayTime.value = 0.025;
+      const wet = oc.createGain(); wet.gain.value = P.wet;
+      comp.connect(pre); pre.connect(conv); conv.connect(wet); wet.connect(oc.destination);
+    }
+    src.start();
+    const out = (await oc.startRendering()).getChannelData(0);
+
+    // توحيد مستوى الصوت (أعلى قمة = -1 ديسيبل)
+    let peak = 0; for (const x of out) peak = Math.max(peak, Math.abs(x));
+    const g = peak ? 0.89 / peak : 1;
+    return wav16(out.map(x => x * g), sr);
+  }
+
+  function wav16(samples, sr){
+    const b = new ArrayBuffer(44 + samples.length * 2), v = new DataView(b);
+    const w = (o, s) => [...s].forEach((ch, i) => v.setUint8(o + i, ch.charCodeAt(0)));
+    w(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); w(8, "WAVE");
+    w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    w(36, "data"); v.setUint32(40, samples.length * 2, true);
+    let o = 44;
+    for (const x of samples){ const c = Math.max(-1, Math.min(1, x)); v.setInt16(o, c * 0x7fff, true); o += 2; }
+    return new Blob([b], {type: "audio/wav"});
+  }
+
+  document.querySelectorAll("#fx button").forEach(btn => btn.addEventListener("click", () => {
+    document.querySelectorAll("#fx button").forEach(x => x.classList.remove("sel"));
+    btn.classList.add("sel"); preset = btn.dataset.p;
+    rebuilders.forEach(f => f());
+  }));
 
   for (const [group, items] of PHRASES){
     const h = document.createElement("h2"); h.textContent = group; list.appendChild(h);
@@ -79,36 +182,53 @@
       total++;
       const c = document.createElement("div"); c.className = "card";
       c.innerHTML = `<div class="t"></div><div class="f"></div>
-        <div class="b"><button class="rec">سجّل</button><button class="play" disabled>اسمع</button>
-        <a class="dl off">حمّل</a></div>`;
+        <div class="b"><button class="rec">سجّل</button><button class="raw" disabled>الأصلي</button>
+        <button class="play" disabled>المحسّن</button><a class="dl off">حمّل</a></div>`;
       c.querySelector(".t").textContent = text;
-      c.querySelector(".f").textContent = key + ".webm";
+      c.querySelector(".f").textContent = key + ".wav";
       list.appendChild(c);
 
-      const recBtn = c.querySelector(".rec"), playBtn = c.querySelector(".play"), dl = c.querySelector(".dl");
-      let url = null, mr = null, stream = null;
+      const recBtn = c.querySelector(".rec"), rawBtn = c.querySelector(".raw"),
+            playBtn = c.querySelector(".play"), dl = c.querySelector(".dl");
+      let rawUrl = null, outUrl = null, buf = null, mr = null, stream = null;
+
+      async function build(){
+        if (!buf) return;
+        dl.classList.add("off"); playBtn.disabled = true; playBtn.textContent = "...";
+        const wav = await enhance(buf, preset);
+        if (outUrl) URL.revokeObjectURL(outUrl);
+        outUrl = URL.createObjectURL(wav);
+        dl.href = outUrl; dl.download = key + ".wav"; dl.classList.remove("off");
+        playBtn.disabled = false; playBtn.textContent = "المحسّن";
+      }
+      rebuilders.push(build);
 
       recBtn.addEventListener("click", async () => {
         if (mr && mr.state === "recording"){ mr.stop(); return; }
         if (active) return;
-        try{ stream = await navigator.mediaDevices.getUserMedia({audio:true}); }
-        catch(e){ alert("لازم تسمح للصفحة تستخدم المايك"); return; }
+        try{
+          stream = await navigator.mediaDevices.getUserMedia({audio: {
+            noiseSuppression: true, echoCancellation: true, autoGainControl: false, channelCount: 1}});
+        }catch(e){ alert("لازم تسمح للصفحة تستخدم المايك"); return; }
         const parts = [];
         mr = new MediaRecorder(stream);
         mr.ondataavailable = e => e.data.size && parts.push(e.data);
-        mr.onstop = () => {
+        mr.onstop = async () => {
           stream.getTracks().forEach(t => t.stop());
           active = null;
           recBtn.classList.remove("on"); recBtn.textContent = "سجّل تاني";
-          if (url) URL.revokeObjectURL(url);
-          url = URL.createObjectURL(new Blob(parts, {type: mr.mimeType || "audio/webm"}));
-          playBtn.disabled = false;
-          dl.href = url; dl.download = key + ".webm"; dl.classList.remove("off");
+          const blob = new Blob(parts, {type: mr.mimeType || "audio/webm"});
+          if (rawUrl) URL.revokeObjectURL(rawUrl);
+          rawUrl = URL.createObjectURL(blob);
+          rawBtn.disabled = false;
+          try{ buf = await ctx().decodeAudioData(await blob.arrayBuffer()); await build(); }
+          catch(e){ playBtn.textContent = "تعذّر"; }
         };
         mr.start(); active = key;
         recBtn.classList.add("on"); recBtn.textContent = "خلصت";
       });
-      playBtn.addEventListener("click", () => { if (url) new Audio(url).play(); });
+      rawBtn.addEventListener("click", () => { if (rawUrl) new Audio(rawUrl).play(); });
+      playBtn.addEventListener("click", () => { if (outUrl) new Audio(outUrl).play(); });
       dl.addEventListener("click", () => {
         recorded.add(key); c.classList.add("done");
         document.getElementById("count").textContent = recorded.size;
