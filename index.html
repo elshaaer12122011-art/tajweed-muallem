@@ -45,6 +45,14 @@
   @media (prefers-reduced-motion:reduce){#rec.on{animation:none}.v{transition:none}}
   #status{font-size:18px;font-weight:700;flex:1}
   #tip{font-size:15px;color:var(--r);margin-top:4px}
+  #list{display:flex;gap:8px;overflow-x:auto;padding:8px 0 2px}
+  #list:empty{display:none}
+  .err{flex:none;max-width:220px;min-height:48px;border-radius:10px;border:1px solid var(--r);
+       background:var(--paper);color:var(--ink);font:15px Amiri,system-ui;text-align:right;padding:4px 10px;
+       display:flex;flex-direction:column}
+  .err b{font-family:"Amiri Quran",Amiri,serif;font-size:19px;color:var(--r)}
+  .err span{font-size:12px;opacity:.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .err.on{background:#ffe0b2;color:#1a1a1a}
   details{font-size:12px;margin-top:4px}
   pre{white-space:pre-wrap;direction:ltr;text-align:left;max-height:160px;overflow:auto;font-size:11px}
 </style>
@@ -66,10 +74,11 @@
   <div class="row">
     <button id="rec">ابدأ</button>
     <div style="flex:1">
-      <div id="status">دوس على أي آية علشان تبدأ منها، وبعدين ابدأ</div>
+      <div id="status">دوس على الآية اللي هتبدأ منها، وبعدين ابدأ واقرأ الصفحة</div>
       <div id="tip"></div>
     </div>
   </div>
+  <div id="list"></div>
   <details id="dev" hidden><summary>تفاصيل للمطوّر</summary><pre id="err"></pre></details>
 </div></div>
 
@@ -138,7 +147,7 @@
         const n = document.createElement("span"); n.className = "n"; n.textContent = `﴿${ar(v.aya)}﴾`;
         span.appendChild(document.createTextNode(" ")); span.appendChild(n);
       }
-      span.addEventListener("click", () => { if (!live){ cur = i; markCur(); clearMarks(); } });
+      span.addEventListener("click", () => { if (!live){ stopReview(); clearAll(); cur = i; markCur(); } });
       txt.appendChild(span);
       txt.appendChild(document.createTextNode(" "));
       if (v.basmala) txt = null;
@@ -190,7 +199,7 @@
     if (/قلقل/.test(t)) return "v_qalqala";
     if (/مد|حرك/.test(t)) return "v_madd";
     if (/وقف/.test(t)) return "v_waqf";
-    return "v_general";
+    return "v_word";
   }
 
   function speak(text){
@@ -239,142 +248,227 @@
     return playUrl(`https://audio.qurancdn.com/wbw/${p(sura)}_${p(aya)}_${p(n)}.mp3`).catch(() => {});
   }
 
-  async function correct(v, w, idx){
-    await line(pick(OPENERS));
-    await line(tip(w));
-    await line("v_listen");
-    await playWord(v.sura, v.aya, idx + 1);
-    await new Promise(r => setTimeout(r, 400));
-    await playWord(v.sura, v.aya, idx + 1);
-    await line(pick(AGAIN));
+  // ---------- التسجيل المتصل ----------
+  // بنقطّع الصوت عند كل وقفة ونبعته للسيرفر يحلله وانت لسه بتقرأ
+  let actx = null, proc = null, srcNode = null;
+  let segBuf = [], segLen = 0, voiced = false, silentMs = 0, noise = 0.01;
+  let sid = "", segIdx = 0, uploads = [], startAt = 0, recSec = 0;
+
+  function downsample(f32, from){
+    const ratio = from / 16000, n = Math.floor(f32.length / ratio), out = new Float32Array(n);
+    for (let i = 0; i < n; i++){
+      const a = Math.floor(i * ratio), b = Math.min(f32.length, Math.floor((i + 1) * ratio));
+      let sum = 0; for (let k = a; k < b; k++) sum += f32[k];
+      out[i] = sum / Math.max(1, b - a);
+    }
+    return out;
   }
 
-  // ---------- التسجيل والتصحيح ----------
-  function newRecorder(){
-    chunks = [];
-    rec = new MediaRecorder(stream);
-    rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
-    rec.start(1000);
-    started = Date.now();
+  function wav16(samples, sr){
+    const b = new ArrayBuffer(44 + samples.length * 2), v = new DataView(b);
+    const w = (o, t) => [...t].forEach((ch, i) => v.setUint8(o + i, ch.charCodeAt(0)));
+    w(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); w(8, "WAVE");
+    w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    w(36, "data"); v.setUint32(40, samples.length * 2, true);
+    let o = 44;
+    for (const x of samples){ const c = Math.max(-1, Math.min(1, x)); v.setInt16(o, c * 0x7fff, true); o += 2; }
+    return new Blob([b], {type: "audio/wav"});
   }
 
-  async function post(blob, v){
+  function cutSegment(){
+    if (!segLen) return;
+    const all = new Float32Array(segLen); let o = 0;
+    for (const c of segBuf){ all.set(c, o); o += c.length; }
+    segBuf = []; segLen = 0; voiced = false; silentMs = 0;
+    if (all.length < actx.sampleRate * 0.6) return;
+    const pcm = downsample(all, actx.sampleRate);
     const fd = new FormData();
-    fd.append("audio", blob, "rec.webm");
-    fd.append("sura", v.sura);
-    fd.append("aya", v.aya);
-    const r = await fetch("/check", {method: "POST", body: fd});
-    return r.json();
+    fd.append("audio", wav16(pcm, 16000), "seg.wav");
+    fd.append("sid", sid); fd.append("idx", segIdx++);
+    const up = fetch("/hear", {method: "POST", body: fd}).then(r => r.json()).catch(() => ({error: "net"}));
+    uploads.push(up);
+    up.then(() => updateProgress());
   }
 
-  function showDev(j){
-    $("dev").hidden = false;
-    $("err").textContent = "heard: " + j.heard + "\n\n" + JSON.stringify(j.words.map(w => w.raw), null, 1);
+  let doneUploads = 0;
+  function updateProgress(){
+    doneUploads++;
+    if (live) $("status").textContent = `يسمعك... (اتحلل ${ar(doneUploads)} من ${ar(uploads.length)} مقطع)`;
   }
 
-  // final=false: لسه بيقرأ، فنحكم بس على الكلمات اللي اتسمعت قبل آخر كلمة
-  function judge(j, final, v){
-    showDev(j);
-    const ws = j.words;
-    let firstOk = -1, last = -1;
-    ws.forEach((w, i) => { if (w.ok){ last = i; if (firstOk < 0) firstOk = i; } });
-    const from = final ? 0 : Math.max(0, firstOk);
-    const upto = final ? ws.length : Math.max(0, last);
-    const bad = [];
-    for (let i = from; i < upto; i++) if (!ws[i].ok || ws[i].notes.length) bad.push(i);
-
-    if (bad.length){
-      stopLive();
-      const spans = vEl(cur).querySelectorAll(".w");
-      bad.forEach(i => spans[i] && spans[i].classList.add(ws[i].ok ? "warn" : "bad"));
-      const i0 = bad[0];
-      if (spans[i0]) spans[i0].classList.add("focus");
-      $("status").textContent = "قِف، فيه غلطة. أعد الآية";
-      $("tip").textContent = [...ws[i0].notes, ...ws[i0].madd].join(" · ") || "راجع نطق الكلمة";
-      correct(v, ws[i0], i0);
-      return;
-    }
-    if (last === ws.length - 1) return advance();
-    if (final){ $("status").textContent = "الآية لم تكتمل، أكملها"; }
-  }
-
-  async function advance(){
-    vEl(cur) && vEl(cur).classList.add("done");
-    clearMarks();
-    const finished = verses[cur];
-    const endsSurah = !finished.basmala && (verses[cur + 1] ? (verses[cur + 1].basmala || verses[cur + 1].aya === 1) : false);
-    try{ if (rec){ rec.ondataavailable = null; rec.stop(); } }catch(e){}
-    if (cur + 1 < verses.length){
-      cur++; markCur();
-    } else {
-      if (pageNo >= 604){ stopLive(); $("status").textContent = "ختمت القرآن، ما شاء الله"; line("v_surah_done"); return; }
-      $("status").textContent = "بيقلب الصفحة...";
-      if (!(await loadPage(pageNo + 1, 0))){ stopLive(); return; }
-    }
-    if (endsSurah){ stopLive(); $("status").textContent = "أتممت السورة"; line("v_surah_done"); return; }
-    if (live){ newRecorder(); $("status").textContent = "أحسنت، أكمل الآية التالية"; }
-  }
-
-  async function tick(){
-    if (!live || busy || chunks.length < 2) return;
-    if ((Date.now() - started) / 1000 > MAX_SEC){
-      stopLive(); $("status").textContent = "الآية طويلة على الموديل، اقرأها على أجزاء";
-      return;
-    }
-    busy = true;
-    const v = verses[cur];
-    try{
-      const j = await post(new Blob(chunks, {type: rec.mimeType || "audio/webm"}), v);
-      if (!live || verses[cur] !== v) return;
-      if (j.error){ $("err").textContent = j.details || j.error; $("dev").hidden = false; return; }
-      judge(j, false, v);
-    }catch(e){
-      $("status").textContent = "السيرفر مش بيرد، ممكن يكون نايم. استنى دقيقة";
-    }finally{ busy = false; }
+  function onAudio(e){
+    if (!live) return;
+    const d = e.inputBuffer.getChannelData(0);
+    let sum = 0; for (let i = 0; i < d.length; i++) sum += d[i] * d[i];
+    const rms = Math.sqrt(sum / d.length), ms = d.length / actx.sampleRate * 1000;
+    const th = Math.max(0.012, noise * 3);
+    if (rms > th){ voiced = true; silentMs = 0; }
+    else { silentMs += ms; noise = noise * 0.95 + rms * 0.05; }
+    if (voiced || segLen){ segBuf.push(new Float32Array(d)); segLen += d.length; }
+    else return;
+    const segSec = segLen / actx.sampleRate;
+    recSec += ms / 1000;
+    if (!voiced && segSec > 1.2){ segBuf = []; segLen = 0; return; }       // سكوت بس
+    if (voiced && silentMs >= 650 && segSec >= 1.2) cutSegment();         // وقفة بعد كلام
+    else if (segSec >= 24 && silentMs >= 200) cutSegment();               // مقطع طويل: اقطع عند أقرب نَفَس
+    else if (segSec >= 28) cutSegment();
   }
 
   async function startLive(){
     if (!verses.length) return;
-    try{ stream = await navigator.mediaDevices.getUserMedia({audio: true}); }
-    catch(e){ $("status").textContent = "لازم تسمح للصفحة تستخدم المايك"; return; }
+    try{
+      stream = await navigator.mediaDevices.getUserMedia({audio: {noiseSuppression: true, echoCancellation: true, channelCount: 1}});
+    }catch(e){ $("status").textContent = "لازم تسمح للصفحة تستخدم المايك"; return; }
+    stopReview();
     speechSynthesis.cancel();
-    clearMarks();
-    live = true; busy = false;
-    newRecorder();
-    timer = setInterval(tick, TICK_MS);
-    $("rec").classList.add("on"); $("rec").textContent = "إيقاف";
-    $("status").textContent = "يسمعك... اقرأ، وقف لحظة في آخر كل آية";
+    clearAll();
+    actx = new (window.AudioContext || window.webkitAudioContext)();
+    srcNode = actx.createMediaStreamSource(stream);
+    proc = actx.createScriptProcessor(4096, 1, 1);
+    proc.onaudioprocess = onAudio;
+    srcNode.connect(proc); proc.connect(actx.destination);
+    sid = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    segIdx = 0; uploads = []; doneUploads = 0; segBuf = []; segLen = 0; voiced = false; silentMs = 0; noise = 0.01; recSec = 0;
+    startAt = cur;
+    live = true;
+    $("rec").classList.add("on"); $("rec").textContent = "خلصت";
+    $("status").textContent = "يسمعك... اقرأ الصفحة، وقف لحظة في آخر كل آية";
+    $("list").innerHTML = ""; $("tip").textContent = "";
     markCur();
   }
 
-  function stopLive(){
+  function stopMic(){
     live = false;
-    clearInterval(timer);
-    try{ if (rec && rec.state !== "inactive"){ rec.ondataavailable = null; rec.stop(); } }catch(e){}
+    try{ proc && (proc.onaudioprocess = null); srcNode && srcNode.disconnect(); proc && proc.disconnect(); }catch(e){}
     if (stream) stream.getTracks().forEach(t => t.stop());
+    try{ actx && actx.close(); }catch(e){}
     $("rec").classList.remove("on"); $("rec").textContent = "ابدأ";
   }
 
-  async function manualStop(){
-    const blob = new Blob(chunks, {type: (rec && rec.mimeType) || "audio/webm"});
-    const v = verses[cur];
-    stopLive();
-    if (blob.size < 3000) return;
-    $("status").textContent = "يصحّح...";
+  async function finish(){
+    if (voiced || segLen) cutSegment();
+    stopMic();
+    if (!uploads.length){ $("status").textContent = "ماسمعتش صوت، جرّب تاني"; return; }
+    $("status").textContent = "يراجع الصفحة...";
+    const res = await Promise.all(uploads);
+    const bad = res.find(r => r.error);
+    if (bad && bad.details){ $("err").textContent = bad.details; $("dev").hidden = false; }
+    const fd = new FormData();
+    fd.append("sid", sid); fd.append("page_no", pageNo); fd.append("start", startAt);
     try{
-      const j = await post(blob, v);
+      const r = await fetch("/review", {method: "POST", body: fd});
+      const j = await r.json();
       if (j.error){ $("status").textContent = j.error; $("err").textContent = j.details || ""; $("dev").hidden = false; return; }
-      judge(j, true, v);
-    }catch(e){ $("status").textContent = "السيرفر مش بيرد"; }
+      showReview(j);
+    }catch(e){ $("status").textContent = "السيرفر مش بيرد، جرّب تاني"; }
   }
 
+  // ---------- عرض المراجعة ----------
+  let errs = [], reviewing = false;
+
+  function clearAll(){
+    document.querySelectorAll(".v.done,.v.cur").forEach(e => e.classList.remove("done", "cur"));
+    clearMarks();
+  }
+
+  // بنربط كل نتيجة بالكلمة بتاعتها في الصفحة حتى لو فيه كلام زيادة
+  function mapWords(spans, words, res){
+    const map = []; let k = 0;
+    for (const d of res){
+      let at = -1;
+      for (let t = k; t < words.length; t++) if (words[t] === d.word){ at = t; break; }
+      if (at < 0) at = Math.max(0, Math.min(k, words.length) - 1);
+      else k = at + 1;
+      map.push(at);
+    }
+    return map;
+  }
+
+  function showReview(j){
+    errs = [];
+    document.querySelectorAll(".v.cur").forEach(e => e.classList.remove("cur"));
+    let read = 0;
+    const readIdx = j.verses.filter(x => x.read).map(x => x.i);
+    const lo = Math.min(...readIdx), hi = Math.max(...readIdx);
+    for (const vr of j.verses){
+      if (!vr.read){
+        if (vr.i > lo && vr.i < hi){   // آية اتنطّت في النص
+          vEl(vr.i).querySelectorAll(".w").forEach(x => x.classList.add("bad"));
+          errs.push({vi: vr.i, wi: 0, d: {word: verses[vr.i].words[0], ok: false, notes: ["الآية دي ماتقرتش"], madd: []}});
+        }
+        continue;
+      }
+      read++;
+      const el = vEl(vr.i), v = verses[vr.i];
+      const spans = el.querySelectorAll(".w");
+      const map = mapWords(spans, v.words, vr.words);
+      let has = false;
+      vr.words.forEach((d, n) => {
+        if (d.ok && !d.notes.length) return;
+        has = true;
+        const sp = spans[map[n]];
+        if (sp) sp.classList.add(d.ok ? "warn" : "bad");
+        errs.push({vi: vr.i, wi: map[n], d});
+      });
+      if (!has) el.classList.add("done");
+    }
+    const box = $("list"); box.innerHTML = "";
+    if (!errs.length){
+      $("status").textContent = read ? `ما شاء الله، ${ar(read)} آية من غير أخطاء` : "ماقدرتش أطابق صوتك بالصفحة";
+      $("tip").textContent = "";
+      if (read) line(pick(["v_good1", "v_good2"]));
+      return;
+    }
+    $("status").textContent = `عدد الأخطاء: ${ar(errs.length)} — دوس على أي غلطة تسمعها تاني`;
+    errs.forEach((e, n) => {
+      const b = document.createElement("button");
+      b.className = "err";
+      const w = document.createElement("b"); w.textContent = verses[e.vi].words[e.wi] || e.d.word;
+      const t = document.createElement("span");
+      t.textContent = [...e.d.notes, ...e.d.madd].join(" · ") || "خطأ في الكلمة";
+      b.append(w, t);
+      b.addEventListener("click", () => { stopReview(); playErrors(n, n + 1); });
+      box.appendChild(b);
+    });
+    playErrors(0, errs.length);
+  }
+
+  function focusErr(e){
+    document.querySelectorAll(".w.focus").forEach(x => x.classList.remove("focus"));
+    document.querySelectorAll(".err.on").forEach(x => x.classList.remove("on"));
+    const sp = vEl(e.vi) && vEl(e.vi).querySelectorAll(".w")[e.wi];
+    if (sp){ sp.classList.add("focus"); sp.scrollIntoView({block: "center", behavior: "smooth"}); }
+    const btn = $("list").children[errs.indexOf(e)];
+    if (btn){ btn.classList.add("on"); btn.scrollIntoView({block: "nearest"}); }
+    $("tip").textContent = [...e.d.notes, ...e.d.madd].join(" · ");
+  }
+
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  async function playErrors(from, to){
+    reviewing = true;
+    for (let n = from; n < to && reviewing; n++){
+      const e = errs[n], v = verses[e.vi];
+      focusErr(e);
+      await line(tip(e.d));
+      if (!reviewing) break;
+      await wait(250);
+      await playWord(v.sura, v.aya, e.wi + 1);
+      if (!reviewing) break;
+      await wait(1100);
+    }
+    reviewing = false;
+  }
+  function stopReview(){ reviewing = false; try{ speechSynthesis.cancel(); }catch(e){} }
+
   // ---------- التحكم ----------
-  $("rec").addEventListener("click", () => live ? manualStop() : startLive());
-  $("prev").addEventListener("click", () => { stopLive(); loadPage(pageNo - 1); });
-  $("nextp").addEventListener("click", () => { stopLive(); loadPage(pageNo + 1); });
-  $("pg").addEventListener("change", () => { stopLive(); loadPage(+$("pg").value); });
+  const stopAll = () => { if (live) stopMic(); stopReview(); $("list").innerHTML = ""; };
+  $("rec").addEventListener("click", () => live ? finish() : startLive());
+  $("prev").addEventListener("click", () => { stopAll(); loadPage(pageNo - 1); });
+  $("nextp").addEventListener("click", () => { stopAll(); loadPage(pageNo + 1); });
+  $("pg").addEventListener("change", () => { stopAll(); loadPage(+$("pg").value); });
   $("surah").addEventListener("change", async () => {
-    stopLive();
+    stopAll();
     const s = +$("surah").value;
     if (await loadPage(START[s - 1])){
       const i = verses.findIndex(v => (v.basmala ? v.of : v.sura) === s);

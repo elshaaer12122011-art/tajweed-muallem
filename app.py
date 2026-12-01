@@ -168,3 +168,156 @@ async def check(audio: UploadFile = File(...), sura: int = Form(...), aya: int =
     finally:
         if os.path.exists(src):
             os.remove(src)
+
+
+# ================= مراجعة الصفحة كاملة =================
+# الموبايل بيبعت صوتك مقطّع عند كل وقفة (/hear) وانت بتقرأ،
+# والسيرفر يحلل كل مقطع فورًا. ولما تخلص، /review يطابق المقاطع بالآيات ويطلّع كل الأخطاء.
+
+import threading  # noqa: E402
+import time  # noqa: E402
+
+SESS = {}
+SESS_LOCK = threading.Lock()
+SR = 16000
+MAX_MODEL_SEC = 29
+
+
+def _clean_sessions():
+    now = time.time()
+    with SESS_LOCK:
+        for k in [k for k, v in SESS.items() if now - v["t"] > 1800]:
+            del SESS[k]
+
+
+def _fmt(w):
+    return {
+        "word": str(w.get("word", "")),
+        "ok": bool(w.get("ok", True)),
+        "madd": [f'{tr(m.get("name"))}: {m.get("heard", "")}' for m in w.get("madd", [])],
+        "notes": [tr(n.get("msg")) for n in w.get("notes", [])],
+    }
+
+
+@app.post("/hear")
+async def hear_segment(audio: UploadFile = File(...), sid: str = Form(...), idx: int = Form(...)):
+    _clean_sessions()
+    src = tempfile.NamedTemporaryFile(suffix=".audio", delete=False).name
+    try:
+        with open(src, "wb") as f:
+            f.write(await audio.read())
+        samples = to_wav16k(src)
+        samples = samples[: MAX_MODEL_SEC * SR]
+        h = hear(samples, riwaya="hafs")
+        with SESS_LOCK:
+            s = SESS.setdefault(sid, {"segs": {}, "t": time.time()})
+            s["segs"][idx] = {"samples": samples, "h": h}
+            s["t"] = time.time()
+        return {"ok": True, "sec": round(len(samples) / SR, 1)}
+    except Exception as e:
+        err = "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]
+        return JSONResponse({"error": "حصل خطأ في تحليل المقطع", "details": err}, status_code=500)
+    finally:
+        if os.path.exists(src):
+            os.remove(src)
+
+
+def _run(words, h):
+    heard, probs, times = h
+    ref = imam.recited(words, heard, riwaya="hafs")
+    res = [_fmt(w) for w in imam.listen(
+        ref, heard, heard_probs=probs, heard_times=times,
+        min_prob=0.3, min_prob_jali=0.7, langs=("ar",),
+    )]
+    # كلمة صح = 1، صح بس عليها ملاحظة (زي زيادة كلام) = نص، غلط = صفر
+    pts = sum(1 if d["ok"] and not d["notes"] else 0.5 if d["ok"] else 0 for d in res)
+    return pts / max(len(words), len(res), 1), res
+
+
+def _split(res, first_words):
+    """يقسم نتيجة آيتين متقريين مع بعض لآيتين."""
+    k = 0
+    for i, d in enumerate(res):
+        if k < len(first_words) and d["word"] == first_words[k]:
+            k += 1
+        if k == len(first_words):
+            return res[: i + 1], res[i + 1:]
+    n = len(first_words)
+    return res[:n], res[n:]
+
+
+@app.post("/review")
+def review(sid: str = Form(...), page_no: int = Form(...), start: int = Form(0)):
+    try:
+        with SESS_LOCK:
+            s = SESS.get(sid)
+        if not s or not s["segs"]:
+            return JSONResponse({"error": "مفيش تسجيل وصل للسيرفر"}, status_code=400)
+        pg = page(page_no)
+        if isinstance(pg, JSONResponse):
+            return pg
+        verses = pg["verses"]
+        segs = [s["segs"][k] for k in sorted(s["segs"])]
+        cache = {}
+
+        def heard_of(i, j):
+            if j == i:
+                return segs[i]["h"]
+            if (i, j) not in cache:
+                cache[(i, j)] = hear(np.concatenate([segs[i]["samples"], segs[j]["samples"]]), riwaya="hafs")
+            return cache[(i, j)]
+
+        out = [None] * len(verses)
+        i, p = 0, max(0, min(start, len(verses) - 1))
+        while i < len(segs) and p < len(verses):
+            w1 = verses[p]["words"]
+            best = ("one",) + _run(w1, heard_of(i, i))
+            if best[1] < 0.85:
+                cands = []
+                if p + 1 < len(verses):
+                    w2 = w1 + verses[p + 1]["words"]
+                    cands.append(("two",) + _run(w2, heard_of(i, i)))
+                if i + 1 < len(segs) and (len(segs[i]["samples"]) + len(segs[i + 1]["samples"])) / SR <= MAX_MODEL_SEC:
+                    cands.append(("merge",) + _run(w1, heard_of(i, i + 1)))
+                if best[1] < 0.4 and p + 1 < len(verses):
+                    cands.append(("skip",) + _run(verses[p + 1]["words"], heard_of(i, i)))
+                for c in cands:
+                    if c[1] > best[1] + 0.05:
+                        best = c
+            kind, score, res = best
+            seg_sec = len(segs[i]["samples"]) / SR
+            if score < 0.2 and seg_sec < 1.5:
+                i += 1  # غالبًا كحة أو صوت جانبي
+                continue
+            if kind == "two":
+                a, b = _split(res, w1)
+                out[p], out[p + 1] = a, b
+                p += 2
+                i += 1
+            elif kind == "skip":
+                out[p + 1] = res  # الآية p اتنطّت
+                p += 2
+                i += 1
+            elif kind == "merge":
+                out[p] = res
+                p += 1
+                i += 2
+            else:
+                out[p] = res
+                p += 1
+                i += 1
+
+        result, errors = [], 0
+        for k, v in enumerate(verses):
+            r = out[k]
+            if r is None:
+                result.append({"i": k, "read": False})
+                continue
+            errors += sum(1 for d in r if not d["ok"] or d["notes"])
+            result.append({"i": k, "read": True, "words": r})
+        with SESS_LOCK:
+            SESS.pop(sid, None)
+        return {"page": page_no, "errors": errors, "verses": result}
+    except Exception as e:
+        err = "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]
+        return JSONResponse({"error": "حصل خطأ في المراجعة", "details": err}, status_code=500)
