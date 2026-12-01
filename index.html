@@ -382,7 +382,7 @@
 
   // ---------- التسجيل المتصل ----------
   // بنقطّع الصوت عند كل وقفة، وننضّفه، ونحلله وانت لسه بتقرأ
-  let actx = null, proc = null, srcNode = null, hpNode = null, lpNode = null, preRoll = [];
+  let actx = null, proc = null, srcNode = null, hpNode = null, lpNode = null, muteNode = null, preRoll = [], captureMode = "";
   let segBuf = [], segLen = 0, voiced = false, silentMs = 0, noise = 0.01;
   let sid = "", segIdx = 0, startAt = 0, segPcm = [];
   let jobs = [], working = false, jobsDone = 0, jobsTotal = 0, jobErrors = 0, clientMs = 0, serverMs = 0;
@@ -446,6 +446,7 @@
     working = true;
     while (jobs.length){
       const job = jobs.shift();
+      await new Promise(r => setTimeout(r, 30));   // نسيب الموبايل ياخد نفسه بين كل مقطع
       try{ await runJob(job); }
       catch(e){
         jobErrors++;
@@ -543,12 +544,11 @@
   function showProgress(){
     const where = ortState === "ready" ? "على موبايلك" : "على السيرفر";
     if (live) $("status").textContent = `يسمعك... حلّلت ${ar(jobsDone)} من ${ar(jobsTotal)} (${where})`;
-    $("err").textContent = `${ortInfo}\nمقاطع: ${segIdx} · وقت الموبايل: ${Math.round(clientMs)}ms · وقت السيرفر: ${serverMs}ms · أخطاء: ${jobErrors}`;
+    $("err").textContent = `${ortInfo} · تسجيل: ${captureMode}\nمقاطع: ${segIdx} · وقت الموبايل: ${Math.round(clientMs)}ms · وقت السيرفر: ${serverMs}ms · أخطاء: ${jobErrors}`;
   }
 
-  function onAudio(e){
+  function onAudio(d){
     if (!live) return;
-    const d = new Float32Array(e.inputBuffer.getChannelData(0));
     // بنقيس الصوت كل 20 ملّي ثانية علشان نعرف طول الوقفة بالظبط
     const fl = Math.round(actx.sampleRate * 0.02), fms = fl / actx.sampleRate * 1000;
     let any = false;
@@ -606,9 +606,36 @@
     srcNode = actx.createMediaStreamSource(stream);
     hpNode = actx.createBiquadFilter(); hpNode.type = "highpass"; hpNode.frequency.value = 70;    // شيل الهمهمة والزن
     lpNode = actx.createBiquadFilter(); lpNode.type = "lowpass"; lpNode.frequency.value = 7600;   // منع التشويه عند التحويل
-    proc = actx.createScriptProcessor(2048, 1, 1);
-    proc.onaudioprocess = onAudio;
-    srcNode.connect(hpNode); hpNode.connect(lpNode); lpNode.connect(proc); proc.connect(actx.destination);
+    srcNode.connect(hpNode); hpNode.connect(lpNode);
+    // التسجيل في خيط صوت منفصل (AudioWorklet): مش بيفوّت صوت حتى لو الموبايل مشغول بالموديل
+    try{
+      const code = `class Cap extends AudioWorkletProcessor{
+        constructor(){ super(); this.buf = new Float32Array(2048); this.n = 0; }
+        process(inputs){
+          const ch = inputs[0] && inputs[0][0];
+          if (ch){
+            for (let i = 0; i < ch.length; i++){
+              this.buf[this.n++] = ch[i];
+              if (this.n === this.buf.length){ this.port.postMessage(this.buf); this.buf = new Float32Array(2048); this.n = 0; }
+            }
+          }
+          return true;
+        }
+      }
+      registerProcessor("cap", Cap);`;
+      const url = URL.createObjectURL(new Blob([code], {type: "application/javascript"}));
+      await actx.audioWorklet.addModule(url);
+      proc = new AudioWorkletNode(actx, "cap");
+      proc.port.onmessage = ev => onAudio(ev.data);
+      captureMode = "worklet";
+    }catch(err){
+      // متصفح قديم: الطريقة القديمة
+      proc = actx.createScriptProcessor(2048, 1, 1);
+      proc.onaudioprocess = ev => onAudio(new Float32Array(ev.inputBuffer.getChannelData(0)));
+      captureMode = "script";
+    }
+    muteNode = actx.createGain(); muteNode.gain.value = 0;     // علشان الصوت مايطلعش من السماعة
+    lpNode.connect(proc); proc.connect(muteNode); muteNode.connect(actx.destination);
     segIdx = 0; segPcm = []; jobs = []; jobsDone = 0; jobsTotal = 0; jobErrors = 0; clientMs = 0; serverMs = 0; selfChecked = false;
     segBuf = []; segLen = 0; voiced = false; silentMs = 0; noise = 0.005; preRoll = [];
     live = true;
@@ -620,7 +647,10 @@
 
   function stopMic(){
     live = false;
-    try{ proc && (proc.onaudioprocess = null); srcNode && srcNode.disconnect(); hpNode && hpNode.disconnect(); lpNode && lpNode.disconnect(); proc && proc.disconnect(); }catch(e){}
+    try{
+      if (proc){ proc.onaudioprocess = null; if (proc.port) proc.port.onmessage = null; proc.disconnect(); }
+      srcNode && srcNode.disconnect(); hpNode && hpNode.disconnect(); lpNode && lpNode.disconnect(); muteNode && muteNode.disconnect();
+    }catch(e){}
     if (stream) stream.getTracks().forEach(t => t.stop());
     try{ actx && actx.close(); }catch(e){}
     $("rec").classList.remove("on"); $("rec").textContent = "ابدأ";
@@ -634,6 +664,7 @@
     if (on) $("rec").textContent = "استنى";
   }
   async function finish(){
+    await new Promise(r => setTimeout(r, 250));   // آخر حتة صوت من خيط التسجيل
     if (voiced || segLen) cutSegment();
     const mySid = sid;          // المراجعة دي للتسجيل ده بس
     reviewPcm = segPcm;         // صوتك في التسجيل ده (علشان "قراءتك")
