@@ -270,20 +270,31 @@
 
   // ---------- الموديل على الموبايل ----------
   // الموبايل بيشغّل موديل التجويد بنفسه (أسرع بكتير من السيرفر المجاني)
-  let ortSess = null, ortState = "loading";
+  let ortSess = null, ortState = "loading", ortInfo = "";
+  async function tryModel(variant){
+    const t0 = performance.now();
+    const r = await fetch("/model.onnx?variant=" + variant);
+    if (!r.ok) throw new Error(variant + " http " + r.status);
+    const buf = await r.arrayBuffer();
+    const sess = await ort.InferenceSession.create(buf, {executionProviders: ["wasm"]});
+    ortInfo = `موديل ${variant} ${(buf.byteLength / 1e6).toFixed(1)}MB في ${Math.round(performance.now() - t0)}ms`;
+    return sess;
+  }
   async function loadModel(){
-    try{
-      if (!window.ort) throw new Error("no ort");
+    const errs = [];
+    if (!window.ort) errs.push("مكتبة onnxruntime ماتحمّلتش");
+    else {
       ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
-      ort.env.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 2);
-      const r = await fetch("/model.onnx");
-      if (!r.ok) throw new Error("model " + r.status);
-      const buf = await r.arrayBuffer();
-      ortSess = await ort.InferenceSession.create(buf, {executionProviders: ["wasm"]});
-      ortState = "ready";
-    }catch(e){
+      ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
+      for (const v of ["auto", "fp32"]){
+        if (!live) $("status").textContent = v === "auto" ? "بيحمّل الموديل على موبايلك..." : "بيجرّب نسخة تانية من الموديل...";
+        try{ ortSess = await tryModel(v); ortState = "ready"; break; }
+        catch(e){ errs.push(v + ": " + (e && e.message ? e.message : e)); }
+      }
+    }
+    if (ortState !== "ready"){
       ortState = "server";
-      $("err").textContent = "الموديل هيشتغل على السيرفر: " + e; $("dev").hidden = false;
+      ortInfo = "الموديل على السيرفر لأن: " + errs.join(" | ");
     }
     if (!live) $("status").textContent = ortState === "ready"
       ? "الموديل جاهز على موبايلك. دوس على الآية اللي هتبدأ منها، وبعدين ابدأ"
@@ -427,7 +438,12 @@
     }
     const {head, feeds} = unpackTensors(await r.arrayBuffer());
     const t0 = performance.now();
-    const outs = await ortSess.run(feeds);
+    let outs;
+    try{ outs = await ortSess.run(feeds); }
+    catch(e){
+      ortState = "server"; ortInfo += " | فشل التشغيل: " + (e && e.message ? e.message : e);
+      throw e;
+    }
     clientMs += performance.now() - t0;
     const {meta, blob} = packOutputs(head.outputs, outs);
     const fd = new FormData();
@@ -448,7 +464,7 @@
   function showProgress(){
     const where = ortState === "ready" ? "على موبايلك" : "على السيرفر";
     if (live) $("status").textContent = `يسمعك... حلّلت ${ar(jobsDone)} من ${ar(jobsTotal)} (${where})`;
-    $("err").textContent = `مقاطع: ${segIdx} · وقت الموبايل: ${Math.round(clientMs)}ms · وقت السيرفر: ${serverMs}ms · أخطاء: ${jobErrors}`;
+    $("err").textContent = `${ortInfo}\nمقاطع: ${segIdx} · وقت الموبايل: ${Math.round(clientMs)}ms · وقت السيرفر: ${serverMs}ms · أخطاء: ${jobErrors}`;
   }
 
   function onAudio(e){

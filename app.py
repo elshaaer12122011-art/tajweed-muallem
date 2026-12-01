@@ -240,8 +240,14 @@ def _model_path():
 
 
 @app.get("/model.onnx")
-def model_file():
+def model_file(variant: str = "auto"):
     p = _model_path()
+    if variant == "fp32":
+        # نسخة الموديل الكاملة (عمليات عادية تشتغل في أي متصفح)
+        d = os.path.join(MODEL_DIR, "onnx")
+        full = [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".onnx") and "int8" not in f and "quant" not in f]
+        if full:
+            p = max(full, key=os.path.getsize)
     if not p:
         return JSONResponse({"error": "model not found"}, status_code=404)
     return FileResponse(p, media_type="application/octet-stream",
@@ -527,6 +533,71 @@ def _split(res, groups):
     return parts
 
 
+# ---------- هيكل الصوت: نقارن اللي الموديل سمعه بنص المصحف ----------
+_SK_MAP = str.maketrans({"ۥ": "و", "ۦ": "ي", "ں": "ن", "ٱ": "ا", "أ": "ء", "إ": "ء", "آ": "ء",
+                         "ؤ": "ء", "ئ": "ء", "ى": "ي", "ة": "ت"})
+_SK_DROP = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06E4\u06E7-\u06ED\u0640\u0687\s]")
+_RUNS = re.compile(r"(.)\1+")
+# الحروف المقطّعة بتتقري بأسمائها: الٓمٓ = ألف لام ميم
+_MUQ = {"ا": "ءلف", "ل": "لم", "م": "ميم", "ص": "صد", "ر": "ر", "ك": "كف", "ه": "ه", "ي": "ي",
+        "ع": "عين", "ط": "ط", "س": "سين", "ح": "ح", "ق": "قف", "ن": "نون"}
+
+
+def _is_muq(w):
+    return "\u0653" in w and not re.search("[\u064B-\u0650]", w)
+
+
+def skel(t):
+    if isinstance(t, (list, tuple)):
+        t = "".join(str(x) for x in t)
+    t = str(t)
+    if _is_muq(t):
+        t = "".join(_MUQ.get(c, c) for c in _SK_DROP.sub("", t).translate(_SK_MAP))
+    else:
+        t = _SK_DROP.sub("", t).translate(_SK_MAP)
+    return _RUNS.sub(r"\1", t.replace("ا", ""))
+
+
+def _best_span(s, H, w, a):
+    """أنهي كلمات من الصفحة اتقرت في المقطع ده؟ بنقارن الهيكل بتاعهم بهيكل اللي اتسمع."""
+    import difflib
+    W, ends = _stream(s)
+    SK = s.setdefault("SK", [skel(x[2]) for x in W])
+    starts = [(w, 0.0)]
+    for back in (1, 2, 3, 4):
+        if w - back >= 0:
+            starts.append((w - back, -0.01 * back))         # رجع كام كلمة بعد الوقفة
+    if a < len(s["verses"]):
+        starts.append((s["vstart"][a], -0.02))              # رجع يعيد الآية من أولها
+    if a > 0:
+        starts.append((s["vstart"][a - 1], -0.04))          # رجع للآية اللي فاتت
+    for ahead in (1, 2):
+        if a + ahead < len(s["verses"]):
+            starts.append((s["vstart"][a + ahead], -0.04))  # نطّ آية
+    seen, best = set(), None
+    for st, bias in starts:
+        if st in seen or st >= len(W):
+            continue
+        seen.add(st)
+        acc = ""
+        for e in range(st + 1, min(len(W), st + 120) + 1):
+            acc += SK[e - 1]
+            if len(acc) < 0.4 * len(H):
+                continue
+            if len(acc) > 1.7 * len(H) + 4:
+                break
+            sm = difflib.SequenceMatcher(None, H, _RUNS.sub(r"\1", acc), autojunk=False)
+            floor = (best[0] - bias - 0.01) if best else 0
+            if sm.real_quick_ratio() < floor or sm.quick_ratio() < floor:
+                continue
+            r = sm.ratio() + bias + (0.005 if e in ends else 0)
+            if best is None or r > best[0]:
+                best = (r, st, e)
+        if best and best[0] >= 0.93 and st == w:
+            break  # تطابق ممتاز من مكانه: مفيش داعي نجرّب بدايات تانية
+    return best
+
+
 def _heard_letters(h):
     heard = h[0]
     if isinstance(heard, (list, tuple)):
@@ -547,60 +618,18 @@ def _stream(s):
     return s["W"], s["ends"]
 
 
-def _ends_for(s, st, est):
-    """نهايات محتملة للمقطع: رؤوس الآيات القريبة من الطول المتوقع + كلمات حوالين التقدير."""
-    W, ends = _stream(s)
-    cum, e_est, out = 0, None, set()
-    for e in range(st + 1, len(W) + 1):
-        cum += W[e - 1][3]
-        if e_est is None and cum >= est:
-            e_est = e
-        if e in ends and 0.45 * est <= cum <= 1.7 * est:
-            out.add(e)
-        if cum > 1.8 * est:
-            break
-    if e_est is None:
-        e_est = len(W)
-    for d in (-2, -1, 0, 1, 2):
-        if st < e_est + d <= len(W):
-            out.add(e_est + d)
-    if not out:
-        out.add(min(len(W), st + 1))
-    return sorted(out, key=lambda e: abs(e - e_est))[:9]
-
-
-RATIOS = (0.45, 0.65, 0.9, 1.2, 1.6, 2.1, 2.8)
-
-
-def _try(s, st, h, bias):
-    W, ends = _stream(s)
-    hl = _heard_letters(h)
-    if s.get("calibrated"):
-        cand = _ends_for(s, st, hl * s["ratio"])
-    else:
-        # لسه مانعرفش الموديل بيكتب الصوت بحروف أكتر ولا أقل من المصحف: نجرّب كل النسب
-        cand = []
-        for r in RATIOS:
-            for e in _ends_for(s, st, hl / r)[:4]:
-                if e not in cand:
-                    cand.append(e)
-    best = None
-    for e in cand:
-        sc, res = _run([x[2] for x in W[st:e]], h)
-        sc += bias + (0.02 if e in ends else 0)
-        if best is None or sc > best[0]:
-            best = (sc, st, e, res)
-        if best[0] >= 0.99 + bias:
-            break  # لقينا تطابق شبه كامل، مفيش داعي نجرّب أكتر
-    return best
-
-
 def _repair_gaps(s):
-    """كلمات ماتغطّتش بين مقطعين: نجرّب نمد المقطع اللي قبلها أو اللي بعدها عليها."""
+    """كلمات ماتغطّتش بين مقطعين: لو هيكلها موجود في صوت المقطع اللي جنبها، نمدّه عليها."""
+    import difflib
     W, ends = _stream(s)
     spans = s.get("spans", {})
+    SK = s.get("SK") or [skel(x[2]) for x in W]
     if not spans:
         return
+
+    def sim(H, st, e):
+        return difflib.SequenceMatcher(None, H, _RUNS.sub(r"\1", "".join(SK[st:e])), autojunk=False).ratio()
+
     for _ in range(3):
         covered = s["words_out"]
         if not covered:
@@ -619,23 +648,26 @@ def _repair_gaps(s):
         fixed = False
         for g0, g1 in gaps:
             best = None
-            for i, (st, e, sc) in spans.items():
+            for i, (st, e, sc, sm0) in spans.items():
                 h = s["segs"].get(i)
                 if h is None:
                     continue
-                if e == g0:      # المقطع اللي قبل الفجوة: نمد آخره
+                if e == g0:
                     ns, ne = st, g1
-                elif st == g1:   # المقطع اللي بعد الفجوة: نمد أوله
+                elif st == g1:
                     ns, ne = g0, e
                 else:
                     continue
-                if ne - ns > 80:
+                if ne - ns > 120:
                     continue
-                nsc, res = _run([x[2] for x in W[ns:ne]], h)
-                if nsc >= sc - 0.12 and (best is None or nsc > best[0]):
-                    best = (nsc, i, ns, ne, res)
+                H = skel(h[0])
+                sm1 = sim(H, ns, ne)
+                if sm1 >= sm0 - 0.02 and (best is None or sm1 > best[0]):
+                    best = (sm1, i, ns, ne)
             if best:
-                nsc, i, ns, ne, res = best
+                sm1, i, ns, ne = best
+                h = s["segs"][i]
+                nsc, res = _run([x[2] for x in W[ns:ne]], h)
                 seg_sec = len(s["samples"][i]) / SR
                 tot = max(1, sum(x[3] for x in W[ns:ne]))
                 cum = 0
@@ -644,7 +676,7 @@ def _repair_gaps(s):
                     cum += W[ns + k][3]
                     s["words_out"][ns + k] = dict(d, seg=i, t=[round(max(0.0, t0 - 0.15), 2),
                                                              round(min(seg_sec, seg_sec * cum / tot + 0.15), 2)])
-                spans[i] = (ns, ne, nsc)
+                spans[i] = (ns, ne, nsc, sm1)
                 fixed = True
         if not fixed:
             return
@@ -727,67 +759,17 @@ def _step(s, final):
         if i not in segs:
             continue  # مقطع فشل تحليله
         h, w = segs[i], s["w"]
-        at_end = w >= len(W)
         a = W[min(w, len(W) - 1)][0]
-        best = (-9, w, w, []) if at_end else _try(s, w, h, 0.0)
-        # القارئ بيعيد كلمة أو اتنين بعد الوقفة: لو أول المقطع فيه "زيادة"، جرّب نبدأ قبلها بكلمة أو اتنين أو تلاتة
-        if not at_end and best[0] < 0.97:
-            lead = best[3][:2]
-            if best[0] < 0.85 or any(_EXTRA_RE.match(n) for d in lead for n in d["notes"]):
-                e0 = best[2]
-                for back in (1, 2, 3):
-                    st = w - back
-                    if st < 0:
-                        break
-                    sc, res = _run([x[2] for x in W[st:e0]], h)
-                    sc += -0.01 * back + (0.02 if e0 in ends else 0)
-                    if sc > best[0] + 0.01:
-                        best = (sc, st, e0, res)
-        if best[0] < 0.85:
-            starts = []
-            if at_end:
-                starts.append((s["vstart"][a], -0.03))          # بعد آخر آية: رجع يعيدها
-            elif W[w][1] > 0:
-                starts.append((s["vstart"][a], -0.03))          # رجع يعيد الآية من أولها
-            for back in (1, 2, 3):
-                if w - back >= 0 and W[w - back][0] == a and (not at_end or back < 3):
-                    starts.append((w - back, -0.02))            # رجع كام كلمة بعد الوقفة
-            if a > 0:
-                starts.append((s["vstart"][a - 1], -0.05))      # رجع للآية اللي فاتت
-            for ahead in (1, 2):
-                if not at_end and a + ahead < len(s["verses"]):
-                    starts.append((s["vstart"][a + ahead], -0.05))  # نطّ آية
-            for st, bias in starts:
-                c = _try(s, st, h, bias)
-                if c and c[0] > best[0] + 0.02:
-                    best = c
-        # لو آخر المقطع فيه "زيادة" أو "سقط": نظبط النهاية كلمة بكلمة
-        cache = {}
-
-        def raw(st_, e_):
-            if (st_, e_) not in cache:
-                cache[(st_, e_)] = _run([x[2] for x in W[st_:e_]], h)
-            return cache[(st_, e_)]
-
-        bonus = lambda e_: 0.02 if e_ in ends else 0
-        for _ in range(6):
-            sc, st, e, res = best
-            if not res or not any(_EXTRA_RE.match(n) or _DROP_RE.match(n) for d in res[-2:] for n in d["notes"]):
-                break
-            bias = sc - raw(st, e)[0] - bonus(e)
-            moved = False
-            for ne in (e + 1, e - 1, e + 2, e - 2):
-                if st < ne <= len(W):
-                    nsc, nres = raw(st, ne)
-                    nsc += bias + bonus(ne)
-                    if nsc > best[0] + 0.005:
-                        best, moved = (nsc, st, ne, nres), True
-                        break
-            if not moved:
-                break
-        sc, st, e, res = best
-        if sc < 0.2:
+        H = skel(h[0])
+        if len(H) < 2:
+            continue
+        found = _best_span(s, H, w, a)
+        if not found or found[0] < 0.4:
             continue  # كحة أو كلام مش من الصفحة
+        sim, st, e = found
+        sc, res = _run([x[2] for x in W[st:e]], h)
+        s.setdefault("spans", {})[i] = (st, e, sc, sim)
+        s["w"] = e
         # مكان كل كلمة في تسجيلك (تقريبي بعدد الحروف)، علشان نسمّعك قراءتك
         seg_sec = len(s["samples"][i]) / SR
         tot = max(1, sum(x[3] for x in W[st:e]))
@@ -807,14 +789,6 @@ def _step(s, final):
                 if k < e:
                     s["words_out"][k] = dict(d, seg=i, t=tpos[k])
                     k += 1
-        span = sum(x[3] for x in W[st:e])
-        r_now = span / _heard_letters(h)
-        if not s.get("calibrated") and sc >= 0.8 and e - st >= 3:
-            s["ratio"], s["calibrated"] = r_now, True
-        elif s.get("calibrated") and sc >= 0.85:
-            s["ratio"] = 0.7 * s["ratio"] + 0.3 * r_now
-        s.setdefault("spans", {})[i] = (st, e, sc)
-        s["w"] = max(s["w"], e) if st >= s["w"] - 3 else e
     if final:
         _repair_gaps(s)
         _drop_stale_notes(s)
@@ -866,10 +840,10 @@ def review(sid: str = Form(...)):
             heard = "" if h is None else (h[0] if isinstance(h[0], str) else " ".join(map(str, h[0])))
             dbg.append({"seg": i, "sec": round(len(s["samples"][i]) / SR, 1),
                         "span": None if not sp else [lab(sp[0]), lab(sp[1] - 1)],
-                        "score": None if not sp else round(sp[2], 2), "heard": heard[:80]})
+                        "score": None if not sp else round(sp[3], 2), "heard": heard[:80]})
         stats = dict(s["stats"], review_ms=int((time.time() - t0) * 1000),
                      segments=len(s["samples"]), analysed=len(s["segs"]),
-                     ratio=round(s.get("ratio", 1.0), 2), segs=dbg)
+                     ratio=0, segs=dbg)
         with SESS_LOCK:
             SESS.pop(sid, None)
         return {"page": s["page_no"], "errors": errors, "verses": result, "stats": stats}
