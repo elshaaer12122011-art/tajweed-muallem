@@ -13,7 +13,7 @@
   @media (prefers-color-scheme:dark){
     :root{--paper:#1c1b16;--ink:#f1ead6;--bg:#11100c;--cur:#4a4120;--g:#81c784;--r:#ef5350;--o:#ffb74d}}
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Amiri,system-ui,sans-serif;padding-bottom:190px}
+  body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Amiri,system-ui,sans-serif;padding-bottom:62vh}
   .top{display:flex;align-items:center;gap:8px;padding:8px 10px;background:var(--frame);color:#fff;position:sticky;top:0;z-index:5}
   .top select,.top input{font:inherit;font-size:16px;padding:6px 8px;border-radius:8px;border:0;min-height:40px}
   .top select{flex:1;min-width:0}
@@ -38,12 +38,12 @@
         padding:10px 12px calc(10px + env(safe-area-inset-bottom));z-index:6;box-shadow:0 -4px 12px #0003}
   .dock .in{max-width:640px;margin:auto}
   .row{display:flex;align-items:center;gap:12px}
-  #rec{width:76px;height:76px;flex:none;border-radius:50%;border:0;background:var(--frame);color:#fff;
+  #rec{width:64px;height:64px;flex:none;border-radius:50%;border:0;background:var(--frame);color:#fff;
        font:700 18px Amiri,system-ui;cursor:pointer}
   #rec.on{background:var(--r);animation:p 1s infinite}
   @keyframes p{50%{transform:scale(1.06)}}
   @media (prefers-reduced-motion:reduce){#rec.on{animation:none}.v{transition:none}}
-  #status{font-size:18px;font-weight:700;flex:1}
+  #status{font-size:16px;font-weight:700;flex:1;line-height:1.4}
   #tip{font-size:15px;color:var(--r);margin-top:4px}
   #list{display:flex;gap:8px;overflow-x:auto;padding:8px 0 2px}
   #list:empty{display:none}
@@ -53,14 +53,16 @@
   .err b{font-family:"Amiri Quran",Amiri,serif;font-size:19px;color:var(--r)}
   .err span{font-size:12px;opacity:.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .err.on{background:#ffe0b2;color:#1a1a1a}
-  #cmp{margin-top:8px;border:2px solid var(--gold);border-radius:12px;padding:8px 10px;background:#b8913a12}
-  .cw{font-size:15px}.cw b{font-family:"Amiri Quran",Amiri,serif;font-size:24px;color:var(--r)}
-  .cr{font-size:14px;color:var(--r);margin:2px 0 6px}
+  #cmp{margin-top:6px;border:2px solid var(--gold);border-radius:12px;padding:4px 10px 8px;background:#b8913a12}
+  .cw{font-size:14px;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+  .cw b{font-family:"Amiri Quran",Amiri,serif;font-size:22px;color:var(--r)}
+  .cr{font-size:13px;color:var(--r)}
   .cb{display:flex;gap:8px}
-  .cb button{flex:1;min-height:46px;border-radius:10px;font:700 16px Amiri,system-ui;cursor:pointer;
+  .cb button{flex:1;min-height:44px;border-radius:10px;font:700 16px Amiri,system-ui;cursor:pointer;
              border:1px solid var(--frame);background:var(--paper);color:var(--ink)}
   #bRight{background:var(--frame);color:#fff}
   details{font-size:12px;margin-top:4px}
+  .copy{min-height:40px;padding:0 14px;border-radius:8px;border:1px solid var(--frame);background:var(--frame);color:#fff;font:700 15px Amiri,system-ui;margin:4px 0}
   pre{white-space:pre-wrap;direction:ltr;text-align:left;max-height:160px;overflow:auto;font-size:11px}
 </style>
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
@@ -87,8 +89,7 @@
     </div>
   </div>
   <div id="cmp" hidden>
-    <div class="cw"><span>الكلمة:</span> <b id="cWord"></b></div>
-    <div class="cr" id="cRule"></div>
+    <div class="cw"><b id="cWord"></b><span class="cr" id="cRule"></span></div>
     <div class="cb">
       <button id="bMine">🔊 قراءتك</button>
       <button id="bRight">✓ الصح</button>
@@ -96,7 +97,8 @@
     </div>
   </div>
   <div id="list"></div>
-  <details id="dev" hidden><summary>تفاصيل للمطوّر</summary><pre id="err"></pre></details>
+  <details id="dev" hidden><summary>تفاصيل للمطوّر</summary>
+    <button id="copy" class="copy">نسخ التقرير</button><pre id="err"></pre></details>
 </div></div>
 
 <script>
@@ -332,7 +334,7 @@
 
   // ---------- التسجيل المتصل ----------
   // بنقطّع الصوت عند كل وقفة، وننضّفه، ونحلله وانت لسه بتقرأ
-  let actx = null, proc = null, srcNode = null, hpNode = null;
+  let actx = null, proc = null, srcNode = null, hpNode = null, lpNode = null, preRoll = [];
   let segBuf = [], segLen = 0, voiced = false, silentMs = 0, noise = 0.01;
   let sid = "", segIdx = 0, startAt = 0, segPcm = [];
   let jobs = [], working = false, jobsDone = 0, jobsTotal = 0, jobErrors = 0, clientMs = 0, serverMs = 0;
@@ -350,12 +352,12 @@
   // تنضيف المقطع: قص السكوت + شيل الإزاحة + توحيد مستوى الصوت
   function cleanPcm(x){
     let mean = 0; for (const v of x) mean += v; mean /= x.length || 1;
-    const win = 320, th = Math.max(0.01, noise * 2.5);
+    const win = 320, th = Math.max(0.005, noise * 2);
     let a = 0, z = x.length;
     const rmsAt = i => { let s2 = 0; for (let k = i; k < Math.min(x.length, i + win); k++){ const v = x[k] - mean; s2 += v * v; } return Math.sqrt(s2 / win); };
     while (a < x.length - win && rmsAt(a) < th) a += win;
     while (z > a + win && rmsAt(z - win) < th) z -= win;
-    a = Math.max(0, a - 3200); z = Math.min(x.length, z + 3200);          // 0.2 ثانية هامش
+    a = Math.max(0, a - 5600); z = Math.min(x.length, z + 4000);          // هامش 0.35 ثانية قبل و0.25 بعد
     const y = new Float32Array(z - a);
     let peak = 0;
     for (let i = 0; i < y.length; i++){ y[i] = x[a + i] - mean; peak = Math.max(peak, Math.abs(y[i])); }
@@ -451,17 +453,34 @@
 
   function onAudio(e){
     if (!live) return;
-    const d = e.inputBuffer.getChannelData(0);
-    let sum = 0; for (let i = 0; i < d.length; i++) sum += d[i] * d[i];
-    const rms = Math.sqrt(sum / d.length), ms = d.length / actx.sampleRate * 1000;
-    const th = Math.max(0.01, noise * 3);
-    if (rms > th){ voiced = true; silentMs = 0; }
-    else { silentMs += ms; noise = noise * 0.95 + rms * 0.05; }
-    if (voiced || segLen){ segBuf.push(new Float32Array(d)); segLen += d.length; }
-    else return;
+    const d = new Float32Array(e.inputBuffer.getChannelData(0));
+    // بنقيس الصوت كل 20 ملّي ثانية علشان نعرف طول الوقفة بالظبط
+    const fl = Math.round(actx.sampleRate * 0.02), fms = fl / actx.sampleRate * 1000;
+    let any = false;
+    for (let o = 0; o + fl <= d.length; o += fl){
+      let sum = 0; for (let i = o; i < o + fl; i++) sum += d[i] * d[i];
+      const rms = Math.sqrt(sum / fl), th = Math.max(0.006, noise * 3);
+      if (rms > th){ any = true; silentMs = 0; }
+      else { silentMs += fms; noise = noise * 0.98 + rms * 0.02; }
+    }
+    if (any){
+      if (!voiced && !segLen){
+        // بداية كلام: نضيف آخر نص ثانية اللي قبله (فيها الهاء والهمزة الخفيفة)
+        for (const c of preRoll){ segBuf.push(c); segLen += c.length; }
+        preRoll = [];
+      }
+      voiced = true;
+    }
+    if (voiced || segLen){ segBuf.push(d); segLen += d.length; }
+    else {
+      preRoll.push(d);
+      let pl = 0; for (const c of preRoll) pl += c.length;
+      while (preRoll.length > 1 && pl - preRoll[0].length >= actx.sampleRate * 0.5){ pl -= preRoll[0].length; preRoll.shift(); }
+      return;
+    }
     const segSec = segLen / actx.sampleRate;
-    if (!voiced && segSec > 1.0){ segBuf = []; segLen = 0; return; }       // سكوت بس
-    if (voiced && silentMs >= 450 && segSec >= 1.0) cutSegment();         // وقفة بعد كلام
+    if (!voiced && segSec > 1.0){ preRoll = segBuf.slice(-6); segBuf = []; segLen = 0; return; }       // سكوت بس
+    if (voiced && silentMs >= 420 && segSec >= 1.0) cutSegment();         // وقفة بعد كلام
     else if (segSec >= 22 && silentMs >= 150) cutSegment();               // مقطع طويل: اقطع عند أقرب نَفَس
     else if (segSec >= 27) cutSegment();
   }
@@ -469,8 +488,9 @@
   async function startLive(){
     if (!verses.length) return;
     try{
+      // فلاتر الموبايل (إزالة الدوشة وتوحيد الصوت) بتشيل الغنة والحروف الهامسة، فبنقفلها
       stream = await navigator.mediaDevices.getUserMedia({audio: {
-        noiseSuppression: true, echoCancellation: true, autoGainControl: true, channelCount: 1}});
+        noiseSuppression: false, echoCancellation: false, autoGainControl: false, channelCount: 1}});
     }catch(e){ $("status").textContent = "لازم تسمح للصفحة تستخدم المايك"; return; }
     stopReview();
     speechSynthesis.cancel();
@@ -485,14 +505,17 @@
       stream.getTracks().forEach(t => t.stop());
       $("status").textContent = "السيرفر لسه بيصحى، استنى دقيقة وجرّب تاني"; return;
     }
-    actx = new (window.AudioContext || window.webkitAudioContext)();
+    // نسجّل على 16 كيلوهرتز مباشرة (المتصفح بيحوّل بجودة عالية)
+    try{ actx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 16000}); }
+    catch(e){ actx = new (window.AudioContext || window.webkitAudioContext)(); }
     srcNode = actx.createMediaStreamSource(stream);
-    hpNode = actx.createBiquadFilter(); hpNode.type = "highpass"; hpNode.frequency.value = 80;   // شيل الهمهمة
-    proc = actx.createScriptProcessor(4096, 1, 1);
+    hpNode = actx.createBiquadFilter(); hpNode.type = "highpass"; hpNode.frequency.value = 70;    // شيل الهمهمة والزن
+    lpNode = actx.createBiquadFilter(); lpNode.type = "lowpass"; lpNode.frequency.value = 7600;   // منع التشويه عند التحويل
+    proc = actx.createScriptProcessor(2048, 1, 1);
     proc.onaudioprocess = onAudio;
-    srcNode.connect(hpNode); hpNode.connect(proc); proc.connect(actx.destination);
+    srcNode.connect(hpNode); hpNode.connect(lpNode); lpNode.connect(proc); proc.connect(actx.destination);
     segIdx = 0; segPcm = []; jobs = []; jobsDone = 0; jobsTotal = 0; jobErrors = 0; clientMs = 0; serverMs = 0;
-    segBuf = []; segLen = 0; voiced = false; silentMs = 0; noise = 0.01;
+    segBuf = []; segLen = 0; voiced = false; silentMs = 0; noise = 0.005; preRoll = [];
     live = true;
     $("rec").classList.add("on"); $("rec").textContent = "خلصت";
     $("status").textContent = "يسمعك... اقرأ الصفحة، وقف لحظة في آخر كل آية";
@@ -502,7 +525,7 @@
 
   function stopMic(){
     live = false;
-    try{ proc && (proc.onaudioprocess = null); srcNode && srcNode.disconnect(); hpNode && hpNode.disconnect(); proc && proc.disconnect(); }catch(e){}
+    try{ proc && (proc.onaudioprocess = null); srcNode && srcNode.disconnect(); hpNode && hpNode.disconnect(); lpNode && lpNode.disconnect(); proc && proc.disconnect(); }catch(e){}
     if (stream) stream.getTracks().forEach(t => t.stop());
     try{ actx && actx.close(); }catch(e){}
     $("rec").classList.remove("on"); $("rec").textContent = "ابدأ";
@@ -601,7 +624,12 @@
     document.querySelectorAll(".w.focus").forEach(x => x.classList.remove("focus"));
     document.querySelectorAll(".err.on").forEach(x => x.classList.remove("on"));
     const sp = vEl(e.vi) && vEl(e.vi).querySelectorAll(".w")[e.wi];
-    if (sp){ sp.classList.add("focus"); sp.scrollIntoView({block: "center", behavior: "smooth"}); }
+    if (sp){
+      sp.classList.add("focus");
+      const r = sp.getBoundingClientRect(), topBar = 70;
+      const free = window.innerHeight - document.querySelector(".dock").offsetHeight - topBar;
+      window.scrollBy({top: r.top - topBar - Math.max(20, free / 3), behavior: "smooth"});
+    }
     const btn = $("list").children[errs.indexOf(e)];
     if (btn){ btn.classList.add("on"); btn.scrollIntoView({block: "nearest"}); }
     $("tip").textContent = "";
@@ -645,6 +673,14 @@
     $("cRule").textContent = [...e.d.notes, ...e.d.madd].join(" · ") || "خطأ في الكلمة";
     $("bMine").disabled = !(e.d.seg != null && e.d.t);
   }
+  let lastReview = null;
+  $("copy").addEventListener("click", async () => {
+    const errsTxt = errs.map(e => `${verses[e.vi].sura}:${verses[e.vi].aya} [${e.wi + 1}] ${verses[e.vi].words[e.wi]} — ${[...e.d.notes, ...e.d.madd].join(" · ")} (seg ${e.d.seg ?? "-"} ${e.d.t ? e.d.t.join("-") : ""})`).join("\n");
+    const txt = `صفحة ${pageNo}\n${$("err").textContent}\n\nالأخطاء:\n${errsTxt}`;
+    try{ await navigator.clipboard.writeText(txt); $("copy").textContent = "اتنسخ ✓ الزقه في الشات"; }
+    catch(e){ $("copy").textContent = "مقدرتش أنسخ، صوّر الشاشة"; }
+    setTimeout(() => $("copy").textContent = "نسخ التقرير", 3000);
+  });
   $("bMine").addEventListener("click", () => { if (curErr){ stopReview(); playMine(curErr); } });
   $("bRight").addEventListener("click", () => { if (curErr){ stopReview(); const v = verses[curErr.vi]; playWord(v.sura, v.aya, curErr.wi + 1); } });
   $("bAyah").addEventListener("click", () => { if (curErr){ stopReview(); playAyah(verses[curErr.vi]); } });

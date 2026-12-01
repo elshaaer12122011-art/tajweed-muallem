@@ -432,7 +432,31 @@ async def hear_segment(request: Request):
 
 # ---------- 3) المطابقة بين المقاطع والآيات ----------
 _EXTRA_RE = re.compile(r"^\s*زيادة\s*[:：]\s*(.+?)\s*$")
+_DROP_RE = re.compile(r"^\s*سقط(?:\s*(?:حرف|حروف|كلمة|كلمات))?\s*[:：]\s*(.+?)\s*$")
+_SOFT_ONSET = set("ءأإآاٱ")
 _HARAKAT = re.compile(r"[ً-ْٰ۟-ۭـ]")
+
+
+def _onset_fix(res):
+    """همزة أول المقطع ساعات بتطلع ضعيفة فالموديل مايسمعهاش؛ مانحسبهاش غلط."""
+    if not res:
+        return res
+    first = res[0]
+    keep, dropped = [], False
+    for n in first["notes"]:
+        m = _DROP_RE.match(n)
+        if m:
+            got = _HARAKAT.sub("", m.group(1)).replace(" ", "")
+            if got and len(got) <= 1 and got in _SOFT_ONSET:
+                dropped = True
+                continue
+        keep.append(n)
+    if dropped:
+        first = dict(first, notes=keep)
+        if not keep and not first["ok"]:
+            first["ok"] = True
+        res = [first] + res[1:]
+    return res
 
 
 def _bleed_fix(res):
@@ -467,11 +491,12 @@ def _run(words, h):
         ref, heard, heard_probs=probs, heard_times=times,
         min_prob=0.3, min_prob_jali=0.7, langs=("ar",),
     )]
-    res = _bleed_fix(res)
+    res = _onset_fix(_bleed_fix(res))
     # النقط: كلمة صح = 1، صح بملاحظة = نص، غلط = صفر
-    # وأي كلام زيادة بيتخصم على قد طوله، علشان آيتين اتقروا مع بعض مايتحسبوش آية واحدة
+    # وأي كلام زيادة أو ناقص بيتخصم على قد طوله، علشان المقطع مايتمدّش على كلام مش فيه
     pts = sum(1 if d["ok"] and not d["notes"] else 0.5 if d["ok"] else 0 for d in res)
-    extra = sum(_letters(m.group(1)) for d in res for n in d["notes"] for m in [_EXTRA_RE.match(n)] if m)
+    extra = sum(_letters(m.group(1)) for d in res for n in d["notes"]
+                for m in [_EXTRA_RE.match(n) or _DROP_RE.match(n)] if m)
     total = max(1, sum(_letters(w) for w in words))
     score = pts / max(len(words), len(res), 1) - extra / total
     return score, res
@@ -625,6 +650,72 @@ def _repair_gaps(s):
             return
 
 
+_NORM = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي"})
+
+
+def _norm(t):
+    return _HARAKAT.sub("", str(t)).translate(_NORM).replace(" ", "")
+
+
+def _similar(a, b):
+    import difflib
+    a, b = _norm(a), _norm(b)
+    if not a or not b:
+        return 0.0
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
+def _drop_stale_notes(s):
+    """
+    ملاحظات قديمة ملهاش لازمة:
+    - "سقط ..." لكلام اتقرا فعلًا في مقطع تاني (القارئ وقف ورجع كمّل)
+    - "زيادة ..." لكلمات من الصفحة اتعادت بعد وقفة (الإعادة بعد الوقف جائزة)
+    """
+    W, _ = _stream(s)
+    out = s["words_out"]
+    for n, d in list(out.items()):
+        if not d["notes"]:
+            continue
+        keep = []
+        for note in d["notes"]:
+            m_drop, m_extra = _DROP_RE.match(note), _EXTRA_RE.match(note)
+            stale = False
+            if m_drop or m_extra:
+                txt = (m_drop or m_extra).group(1)
+                for a in range(max(0, n - 5), min(len(W), n + 6)):
+                    for b in range(a + 1, min(len(W), a + 6) + 1):
+                        if not (a <= n < b or b <= n or a > n):
+                            continue
+                        if _similar(txt, "".join(W[k][2] for k in range(a, b))) < 0.7:
+                            continue
+                        if m_drop:
+                            if a <= n < b:
+                                continue  # بيوصف حروف من الكلمة نفسها: غلطة حقيقية
+                            # بيوصف كلمات تانية: نشيله من هنا، والكلمات دي تتعلّم لوحدها لو ماتقرتش
+                            stale = True
+                            for k in range(a, b):
+                                o = out.get(k)
+                                if o is None:
+                                    continue  # هتتعلّم "ماتقرتش" لوحدها
+                                if o.get("seg") == d.get("seg") and o["ok"] and not o["notes"]:
+                                    out[k] = dict(o, ok=False, notes=["الكلمة دي ماتقرتش"])
+                        else:
+                            # كلمات من قبل اتعادت
+                            if b <= n + 1 and all(k in out for k in range(a, b)):
+                                stale = True
+                        if stale:
+                            break
+                    if stale:
+                        break
+            if not stale:
+                keep.append(note)
+        if len(keep) != len(d["notes"]):
+            nd = dict(d, notes=keep)
+            if not keep and not d["ok"] and not d["madd"]:
+                nd["ok"] = True
+            out[n] = nd
+
+
 def _step(s, final):
     W, ends = _stream(s)
     segs = s["segs"]
@@ -670,6 +761,30 @@ def _step(s, final):
                 c = _try(s, st, h, bias)
                 if c and c[0] > best[0] + 0.02:
                     best = c
+        # لو آخر المقطع فيه "زيادة" أو "سقط": نظبط النهاية كلمة بكلمة
+        cache = {}
+
+        def raw(st_, e_):
+            if (st_, e_) not in cache:
+                cache[(st_, e_)] = _run([x[2] for x in W[st_:e_]], h)
+            return cache[(st_, e_)]
+
+        bonus = lambda e_: 0.02 if e_ in ends else 0
+        for _ in range(6):
+            sc, st, e, res = best
+            if not res or not any(_EXTRA_RE.match(n) or _DROP_RE.match(n) for d in res[-2:] for n in d["notes"]):
+                break
+            bias = sc - raw(st, e)[0] - bonus(e)
+            moved = False
+            for ne in (e + 1, e - 1, e + 2, e - 2):
+                if st < ne <= len(W):
+                    nsc, nres = raw(st, ne)
+                    nsc += bias + bonus(ne)
+                    if nsc > best[0] + 0.005:
+                        best, moved = (nsc, st, ne, nres), True
+                        break
+            if not moved:
+                break
         sc, st, e, res = best
         if sc < 0.2:
             continue  # كحة أو كلام مش من الصفحة
@@ -702,6 +817,7 @@ def _step(s, final):
         s["w"] = max(s["w"], e) if st >= s["w"] - 3 else e
     if final:
         _repair_gaps(s)
+        _drop_stale_notes(s)
     # تجميع النتايج لكل آية
     out = {}
     covered = sorted(s["words_out"])
