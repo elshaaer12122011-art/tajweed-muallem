@@ -388,7 +388,8 @@ async def fin(request: Request):
     t0 = time.time()
     form = await request.form()
     token = form["token"]
-    job = PREP.pop(token, None)
+    dry = form.get("dry") == "1"
+    job = PREP.get(token) if dry else PREP.pop(token, None)
     if not job:
         return JSONResponse({"error": "token expired"}, status_code=400)
     s = _sess(job["sid"])
@@ -406,10 +407,13 @@ async def fin(request: Request):
         return JSONResponse({"error": "fin failed", "details": err}, status_code=500)
     finally:
         _TL.mode, _TL.outputs = None, None
+    if dry:
+        # اختبار ذاتي: نرجّع اللي الموبايل سمعه من غير ما نخزّنه
+        return {"ok": True, "ms": int((time.time() - t0) * 1000), "sk": skel(h[0])}
     _store(s, job["kind"], job["i"], job["j"], h)
     ms = int((time.time() - t0) * 1000)
     s["stats"]["server_ms"] += ms
-    return {"ok": True, "ms": ms, "aligned": s["p"]}
+    return {"ok": True, "ms": ms, "aligned": s["p"], "sk": skel(h[0])}
 
 
 # ---------- احتياطي: الموديل على السيرفر ----------
@@ -430,6 +434,9 @@ async def hear_segment(request: Request):
     except Exception as e:
         err = "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]
         return JSONResponse({"error": "حصل خطأ في تحليل المقطع", "details": err}, status_code=500)
+    if form.get("probe") == "1":
+        # اختبار ذاتي: نرجّع اللي السيرفر سمعه من غير ما نخزّنه
+        return {"ok": True, "ms": int((time.time() - t0) * 1000), "sk": skel(h[0])}
     _store(s, kind, i, j, h)
     ms = int((time.time() - t0) * 1000)
     s["stats"]["server_ms"] += ms

@@ -97,8 +97,9 @@
     </div>
   </div>
   <div id="list"></div>
-  <details id="dev" hidden><summary>تفاصيل للمطوّر</summary>
-    <button id="copy" class="copy">نسخ التقرير</button><pre id="err"></pre></details>
+  <details id="dev"><summary>تفاصيل للمطوّر</summary>
+    <button id="copy" class="copy">نسخ التقرير</button>
+    <button id="where" class="copy"></button><pre id="err"></pre></details>
 </div></div>
 
 <script>
@@ -280,7 +281,14 @@
     ortInfo = `موديل ${variant} ${(buf.byteLength / 1e6).toFixed(1)}MB في ${Math.round(performance.now() - t0)}ms`;
     return sess;
   }
+  let forceServer = false;
+  try{ forceServer = localStorage.getItem("muallem_server") === "1"; }catch(e){}
+  function whereLabel(){
+    $("where").textContent = forceServer ? "الموديل على: السيرفر (دوس للموبايل)" : "الموديل على: الموبايل (دوس للسيرفر)";
+  }
   async function loadModel(){
+    whereLabel();
+    if (forceServer){ ortState = "server"; ortInfo = "الموديل على السيرفر (اختيارك)"; return; }
     const errs = [];
     if (!window.ort) errs.push("مكتبة onnxruntime ماتحمّلتش");
     else {
@@ -446,12 +454,54 @@
     }
     clientMs += performance.now() - t0;
     const {meta, blob} = packOutputs(head.outputs, outs);
-    const fd = new FormData();
-    fd.append("token", head.token); fd.append("meta", JSON.stringify(meta)); fd.append("data", blob, "out.bin");
-    const r2 = await fetch("/fin", {method: "POST", body: fd});
+    const finForm = dry => {
+      const fd = new FormData();
+      fd.append("token", head.token); fd.append("meta", JSON.stringify(meta)); fd.append("data", blob, "out.bin");
+      if (dry) fd.append("dry", "1");
+      return fd;
+    };
+    if (!selfChecked){
+      // أول مقطع: نتأكد إن الموبايل سامع زي السيرفر قبل ما نخزّن أي حاجة
+      const jd = await (await fetch("/fin", {method: "POST", body: finForm(true)})).json();
+      if (jd.error) throw new Error(jd.details || jd.error);
+      if (!(await selfCheck(job, jd.sk || ""))) return serverJob(job);
+    }
+    const r2 = await fetch("/fin", {method: "POST", body: finForm(false)});
     const j2 = await r2.json();
     if (j2.error) throw new Error(j2.details || j2.error);
     serverMs += (head.ms || 0) + (j2.ms || 0);
+  }
+
+  // اختبار ذاتي على أول مقطع: الموبايل والسيرفر لازم يسمعوا نفس الكلام
+  let selfChecked = false;
+  function sim(a, b){
+    if (!a || !b) return 0;
+    const m = a.length, n = b.length, d = Array.from({length: m + 1}, (_, i) => [i]);
+    for (let j = 1; j <= n; j++) d[0][j] = j;
+    for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++)
+      d[i][j] = Math.min(d[i-1][j] + 1, d[i][j-1] + 1, d[i-1][j-1] + (a[i-1] === b[j-1] ? 0 : 1));
+    return 1 - d[m][n] / Math.max(m, n);
+  }
+  async function selfCheck(job, phoneSk){
+    selfChecked = true;
+    try{
+      const fd = jobForm(job); fd.append("probe", "1");
+      const r = await fetch("/hear", {method: "POST", body: fd});
+      const j = await r.json();
+      if (j.error) return true;
+      serverMs += j.ms || 0;
+      const sc = sim(phoneSk, j.sk || "");
+      if (sc < 0.85){
+        // الموبايل سامع غلط: نقفله، والمقطع ده وكل اللي بعده على السيرفر
+        ortState = "server"; forceServer = true;
+        try{ localStorage.setItem("muallem_server", "1"); }catch(e){}
+        whereLabel();
+        ortInfo = `الاختبار الذاتي: الموبايل سمع غير السيرفر (تشابه ${Math.round(sc * 100)}%)، فاتقفل وبقى على السيرفر\nالموبايل: ${phoneSk.slice(0, 60)}\nالسيرفر: ${(j.sk || "").slice(0, 60)}`;
+        return false;
+      }
+      ortInfo += ` · الاختبار الذاتي نجح (تشابه ${Math.round(sc * 100)}%)`;
+      return true;
+    }catch(e){ return true; }
   }
 
   async function serverJob(job){
@@ -504,9 +554,9 @@
   async function startLive(){
     if (!verses.length) return;
     try{
-      // فلاتر الموبايل (إزالة الدوشة وتوحيد الصوت) بتشيل الغنة والحروف الهامسة، فبنقفلها
+      // نفس إعدادات الميكروفون اللي الموديل سمع بيها صح
       stream = await navigator.mediaDevices.getUserMedia({audio: {
-        noiseSuppression: false, echoCancellation: false, autoGainControl: false, channelCount: 1}});
+        noiseSuppression: true, echoCancellation: true, autoGainControl: true, channelCount: 1}});
     }catch(e){ $("status").textContent = "لازم تسمح للصفحة تستخدم المايك"; return; }
     stopReview();
     speechSynthesis.cancel();
@@ -530,7 +580,7 @@
     proc = actx.createScriptProcessor(2048, 1, 1);
     proc.onaudioprocess = onAudio;
     srcNode.connect(hpNode); hpNode.connect(lpNode); lpNode.connect(proc); proc.connect(actx.destination);
-    segIdx = 0; segPcm = []; jobs = []; jobsDone = 0; jobsTotal = 0; jobErrors = 0; clientMs = 0; serverMs = 0;
+    segIdx = 0; segPcm = []; jobs = []; jobsDone = 0; jobsTotal = 0; jobErrors = 0; clientMs = 0; serverMs = 0; selfChecked = false;
     segBuf = []; segLen = 0; voiced = false; silentMs = 0; noise = 0.005; preRoll = [];
     live = true;
     $("rec").classList.add("on"); $("rec").textContent = "خلصت";
@@ -561,8 +611,9 @@
       if (j.error){ $("status").textContent = j.error; $("err").textContent = j.details || ""; $("dev").hidden = false; return; }
       $("err").textContent += `\nمراجعة: ${j.stats.review_ms}ms · اتحلل ${j.stats.analysed} من ${j.stats.segments} · نسبة: ${j.stats.ratio}\n` +
         (j.stats.segs || []).map(g => `#${g.seg} ${g.sec}s → ${g.span ? g.span.join(" ← ") : "—"} (${g.score ?? "-"})  ${g.heard}`).join("\n");
+      $("dev").hidden = false;
       showReview(j);
-    }catch(e){ $("status").textContent = "السيرفر مش بيرد، جرّب تاني"; }
+    }catch(e){ $("status").textContent = "السيرفر مش بيرد، جرّب تاني"; $("dev").hidden = false; }
   }
 
   // ---------- عرض المراجعة ----------
@@ -690,6 +741,13 @@
     $("bMine").disabled = !(e.d.seg != null && e.d.t);
   }
   let lastReview = null;
+  $("where").addEventListener("click", () => {
+    forceServer = !forceServer;
+    try{ localStorage.setItem("muallem_server", forceServer ? "1" : "0"); }catch(e){}
+    whereLabel();
+    if (forceServer){ ortState = "server"; ortInfo = "الموديل على السيرفر (اختيارك)"; }
+    else { ortState = "loading"; loadModel(); }
+  });
   $("copy").addEventListener("click", async () => {
     const errsTxt = errs.map(e => `${verses[e.vi].sura}:${verses[e.vi].aya} [${e.wi + 1}] ${verses[e.vi].words[e.wi]} — ${[...e.d.notes, ...e.d.madd].join(" · ")} (seg ${e.d.seg ?? "-"} ${e.d.t ? e.d.t.join("-") : ""})`).join("\n");
     const txt = `صفحة ${pageNo}\n${$("err").textContent}\n\nالأخطاء:\n${errsTxt}`;
