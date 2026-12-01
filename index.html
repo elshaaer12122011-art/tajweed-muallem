@@ -53,6 +53,13 @@
   .err b{font-family:"Amiri Quran",Amiri,serif;font-size:19px;color:var(--r)}
   .err span{font-size:12px;opacity:.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .err.on{background:#ffe0b2;color:#1a1a1a}
+  #cmp{margin-top:8px;border:2px solid var(--gold);border-radius:12px;padding:8px 10px;background:#b8913a12}
+  .cw{font-size:15px}.cw b{font-family:"Amiri Quran",Amiri,serif;font-size:24px;color:var(--r)}
+  .cr{font-size:14px;color:var(--r);margin:2px 0 6px}
+  .cb{display:flex;gap:8px}
+  .cb button{flex:1;min-height:46px;border-radius:10px;font:700 16px Amiri,system-ui;cursor:pointer;
+             border:1px solid var(--frame);background:var(--paper);color:var(--ink)}
+  #bRight{background:var(--frame);color:#fff}
   details{font-size:12px;margin-top:4px}
   pre{white-space:pre-wrap;direction:ltr;text-align:left;max-height:160px;overflow:auto;font-size:11px}
 </style>
@@ -77,6 +84,15 @@
     <div style="flex:1">
       <div id="status">دوس على الآية اللي هتبدأ منها، وبعدين ابدأ واقرأ الصفحة</div>
       <div id="tip"></div>
+    </div>
+  </div>
+  <div id="cmp" hidden>
+    <div class="cw"><span>الكلمة:</span> <b id="cWord"></b></div>
+    <div class="cr" id="cRule"></div>
+    <div class="cb">
+      <button id="bMine">🔊 قراءتك</button>
+      <button id="bRight">✓ الصح</button>
+      <button id="bAyah">الآية كاملة</button>
     </div>
   </div>
   <div id="list"></div>
@@ -181,6 +197,7 @@
     v_word: "خطأ",
     v_general: "راجِعْ",
     v_listen: "استمِعْ",
+    v_you: "قراءتُك", v_right: "الصحيح",
     v_again1: "أعِدْ", v_again2: "كرِّرْ", v_again3: "مُجدَّدًا",
     v_good1: "أحسنتَ", v_good2: "مُمتاز",
     v_surah_done: "أتممتَ",
@@ -479,7 +496,7 @@
     live = true;
     $("rec").classList.add("on"); $("rec").textContent = "خلصت";
     $("status").textContent = "يسمعك... اقرأ الصفحة، وقف لحظة في آخر كل آية";
-    $("list").innerHTML = ""; $("tip").textContent = "";
+    $("list").innerHTML = ""; $("tip").textContent = ""; $("cmp").hidden = true;
     markCur();
   }
 
@@ -586,10 +603,50 @@
     if (sp){ sp.classList.add("focus"); sp.scrollIntoView({block: "center", behavior: "smooth"}); }
     const btn = $("list").children[errs.indexOf(e)];
     if (btn){ btn.classList.add("on"); btn.scrollIntoView({block: "nearest"}); }
-    $("tip").textContent = [...e.d.notes, ...e.d.madd].join(" · ");
+    $("tip").textContent = "";
+    showCmp(e);
   }
 
   const wait = ms => new Promise(r => setTimeout(r, ms));
+
+  // صوتك انت وانت بتقرأ الكلمة (من التسجيل اللي على الموبايل)
+  let pctx = null, playingSrc = null;
+  function playMine(e){
+    return new Promise(res => {
+      const d = e.d, pcm = d.seg != null && segPcm[d.seg];
+      if (!pcm || !d.t){ res(); return; }
+      try{
+        pctx = pctx || new (window.AudioContext || window.webkitAudioContext)();
+        const a = Math.floor(d.t[0] * 16000), b = Math.min(pcm.length, Math.ceil(d.t[1] * 16000));
+        if (b - a < 800){ res(); return; }
+        const buf = pctx.createBuffer(1, b - a, 16000);
+        buf.copyToChannel(pcm.slice(a, b), 0);
+        const src = pctx.createBufferSource(); src.buffer = buf; src.connect(pctx.destination);
+        src.onended = () => res();
+        playingSrc = src;
+        pctx.resume().then(() => src.start());
+        setTimeout(res, (b - a) / 16 + 1500);
+      }catch(err){ res(); }
+    });
+  }
+
+  // الآية كاملة بصوت الشيخ مشاري العفاسي
+  function playAyah(v){
+    const p = x => String(x).padStart(3, "0");
+    return playUrl(`https://everyayah.com/data/Alafasy_128kbps/${p(v.sura)}${p(v.aya)}.mp3`).catch(() => {});
+  }
+
+  let curErr = null;
+  function showCmp(e){
+    curErr = e;
+    $("cmp").hidden = false;
+    $("cWord").textContent = verses[e.vi].words[e.wi] || e.d.word;
+    $("cRule").textContent = [...e.d.notes, ...e.d.madd].join(" · ") || "خطأ في الكلمة";
+    $("bMine").disabled = !(e.d.seg != null && e.d.t);
+  }
+  $("bMine").addEventListener("click", () => { if (curErr){ stopReview(); playMine(curErr); } });
+  $("bRight").addEventListener("click", () => { if (curErr){ stopReview(); const v = verses[curErr.vi]; playWord(v.sura, v.aya, curErr.wi + 1); } });
+  $("bAyah").addEventListener("click", () => { if (curErr){ stopReview(); playAyah(verses[curErr.vi]); } });
   async function playErrors(from, to){
     reviewing = true;
     for (let n = from; n < to && reviewing; n++){
@@ -597,17 +654,30 @@
       focusErr(e);
       await line(tip(e.d));
       if (!reviewing) break;
-      await wait(250);
+      if (e.d.seg != null && e.d.t){
+        await wait(200);
+        await line("v_you");
+        if (!reviewing) break;
+        await playMine(e);
+        if (!reviewing) break;
+      }
+      await wait(300);
+      await line("v_right");
+      if (!reviewing) break;
       await playWord(v.sura, v.aya, e.wi + 1);
       if (!reviewing) break;
       await wait(1100);
     }
     reviewing = false;
   }
-  function stopReview(){ reviewing = false; try{ speechSynthesis.cancel(); }catch(e){} }
+  function stopReview(){
+    reviewing = false;
+    try{ speechSynthesis.cancel(); }catch(e){}
+    try{ playingSrc && playingSrc.stop(); }catch(e){}
+  }
 
   // ---------- التحكم ----------
-  const stopAll = () => { if (live) stopMic(); stopReview(); $("list").innerHTML = ""; };
+  const stopAll = () => { if (live) stopMic(); stopReview(); $("list").innerHTML = ""; $("cmp").hidden = true; };
   $("rec").addEventListener("click", () => live ? finish() : startLive());
   $("prev").addEventListener("click", () => { stopAll(); loadPage(pageNo - 1); });
   $("nextp").addEventListener("click", () => { stopAll(); loadPage(pageNo + 1); });

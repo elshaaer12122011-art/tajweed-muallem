@@ -606,16 +606,24 @@ def _step(s, final):
         sc, st, e, res = best
         if sc < 0.2:
             continue  # كحة أو كلام مش من الصفحة
+        # مكان كل كلمة في تسجيلك (تقريبي بعدد الحروف)، علشان نسمّعك قراءتك
+        seg_sec = len(s["samples"][i]) / SR
+        tot = max(1, sum(x[3] for x in W[st:e]))
+        cum, tpos = 0, {}
+        for n in range(st, e):
+            t0 = seg_sec * cum / tot
+            cum += W[n][3]
+            tpos[n] = [round(max(0.0, t0 - 0.15), 2), round(min(seg_sec, seg_sec * cum / tot + 0.15), 2)]
         if len(res) == e - st:
             for n, d in enumerate(res):
-                s["words_out"][st + n] = d
+                s["words_out"][st + n] = dict(d, seg=i, t=tpos[st + n])
         else:
             k = st
             for d in res:
                 while k < e and W[k][2] != d["word"]:
                     k += 1
                 if k < e:
-                    s["words_out"][k] = d
+                    s["words_out"][k] = dict(d, seg=i, t=tpos[k])
                     k += 1
         if sc >= 0.9:
             span = sum(x[3] for x in W[st:e])
