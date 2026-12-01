@@ -96,9 +96,9 @@
   const ctx = () => _ctx || (_ctx = new (window.AudioContext || window.webkitAudioContext)());
 
   const PRESETS = {
-    clean:  {low: 1.5, presence: 2,   air: 1,   verb: 0,   wet: 0},
-    warm:   {low: 4,   presence: 2.5, air: 1.5, verb: 0.9, wet: 0.14},
-    masjid: {low: 3,   presence: 2,   air: 1,   verb: 2.6, wet: 0.30},
+    clean:  {low: 1,   presence: 4.5, air: 3,   verb: 0,   wet: 0},
+    warm:   {low: 2.5, presence: 4,   air: 2.5, verb: 0.8, wet: 0.10},
+    masjid: {low: 2,   presence: 3.5, air: 2,   verb: 2.4, wet: 0.24},
   };
 
   // قص السكوت من أول وآخر التسجيل
@@ -154,10 +154,13 @@
     src.start();
     const out = (await oc.startRendering()).getChannelData(0);
 
-    // توحيد مستوى الصوت (أعلى قمة = -1 ديسيبل)
-    let peak = 0; for (const x of out) peak = Math.max(peak, Math.abs(x));
-    const g = peak ? 0.89 / peak : 1;
-    return wav16(out.map(x => x * g), sr);
+    // قوة صوت عالية: نوصّل متوسط الصوت لمستوى عالي، ونمنع التشويش بحدّ ناعم
+    let s2 = 0, n = 0;
+    for (const x of out) if (Math.abs(x) > 0.01){ s2 += x * x; n++; }
+    const rms = Math.sqrt(s2 / Math.max(1, n));
+    const g = rms > 0 ? Math.min(30, 0.22 / rms) : 1;
+    const soft = x => 0.97 * Math.tanh(x * g);   // حدّ ناعم: عمره ما يعدّي أقصى مستوى
+    return wav16(out.map(soft), sr);
   }
 
   function wav16(samples, sr){
@@ -209,8 +212,9 @@
         if (mr && mr.state === "recording"){ mr.stop(); return; }
         if (active) return;
         try{
+          // فلتر الدوشة بتاع الموبايل بيكتم الصوت، فبنقفله
           stream = await navigator.mediaDevices.getUserMedia({audio: {
-            noiseSuppression: true, echoCancellation: true, autoGainControl: false, channelCount: 1}});
+            noiseSuppression: false, echoCancellation: false, autoGainControl: false, channelCount: 1}});
         }catch(e){ alert("لازم تسمح للصفحة تستخدم المايك"); return; }
         const parts = [];
         mr = new MediaRecorder(stream);

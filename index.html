@@ -252,11 +252,53 @@
     });
   }
 
+  // ---------- تكبير الصوت وتوضيحه ----------
+  let pctx = null, playingSrc = null;
+  function audioCtx(){
+    pctx = pctx || new (window.AudioContext || window.webkitAudioContext)();
+    if (pctx.state === "suspended") pctx.resume();
+    return pctx;
+  }
+  // سلسلة: تفتيح الحروف ← ضغط ← تكبير ← حماية من التشويش
+  function loudChain(ctx, gain){
+    const hp = ctx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 90;
+    const mud = ctx.createBiquadFilter(); mud.type = "peaking"; mud.frequency.value = 300; mud.Q.value = 1; mud.gain.value = -3;
+    const pres = ctx.createBiquadFilter(); pres.type = "peaking"; pres.frequency.value = 3000; pres.Q.value = 0.8; pres.gain.value = 5;
+    const air = ctx.createBiquadFilter(); air.type = "highshelf"; air.frequency.value = 7000; air.gain.value = 3;
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -26; comp.ratio.value = 4; comp.knee.value = 6; comp.attack.value = 0.003; comp.release.value = 0.15;
+    const g = ctx.createGain(); g.gain.value = gain;
+    const lim = ctx.createDynamicsCompressor();
+    lim.threshold.value = -2; lim.ratio.value = 20; lim.knee.value = 0; lim.attack.value = 0.001; lim.release.value = 0.05;
+    hp.connect(mud); mud.connect(pres); pres.connect(air); air.connect(comp); comp.connect(g); g.connect(lim); lim.connect(ctx.destination);
+    return hp;
+  }
+  function playBuffer(buf, gain){
+    return new Promise(res => {
+      const ctx = audioCtx();
+      const src = ctx.createBufferSource(); src.buffer = buf;
+      src.connect(loudChain(ctx, gain));
+      src.onended = () => res();
+      playingSrc = src;
+      src.start();
+      setTimeout(res, buf.duration * 1000 + 1500);
+    });
+  }
+  const clipCache = {};
+  async function playLoud(url){
+    if (!(url in clipCache)){
+      const r = await fetch(url);
+      if (!r.ok) throw new Error("404");
+      clipCache[url] = await audioCtx().decodeAudioData(await r.arrayBuffer());
+    }
+    return playBuffer(clipCache[url], 2.5);
+  }
+
   const missing = new Set();
   async function line(key){
     if (!missing.has(key)){
       for (const ext of ["wav", "webm", "m4a", "mp3", "ogg"]){
-        try{ await playUrl(`/v/${key}.${ext}`); return; }catch(e){}
+        try{ await playLoud(`/v/${key}.${ext}`); return; }catch(e){}
       }
       missing.add(key);
     }
@@ -781,24 +823,16 @@
   const wait = ms => new Promise(r => setTimeout(r, ms));
 
   // صوتك انت وانت بتقرأ الكلمة (من التسجيل اللي على الموبايل)
-  let pctx = null, playingSrc = null;
   function playMine(e){
-    return new Promise(res => {
-      const d = e.d, pcm = d.seg != null && reviewPcm[d.seg];
-      if (!pcm || !d.t){ res(); return; }
-      try{
-        pctx = pctx || new (window.AudioContext || window.webkitAudioContext)();
-        const a = Math.floor(d.t[0] * 16000), b = Math.min(pcm.length, Math.ceil(d.t[1] * 16000));
-        if (b - a < 800){ res(); return; }
-        const buf = pctx.createBuffer(1, b - a, 16000);
-        buf.copyToChannel(pcm.slice(a, b), 0);
-        const src = pctx.createBufferSource(); src.buffer = buf; src.connect(pctx.destination);
-        src.onended = () => res();
-        playingSrc = src;
-        pctx.resume().then(() => src.start());
-        setTimeout(res, (b - a) / 16 + 1500);
-      }catch(err){ res(); }
-    });
+    const d = e.d, pcm = d.seg != null && reviewPcm[d.seg];
+    if (!pcm || !d.t) return Promise.resolve();
+    try{
+      const a = Math.floor(d.t[0] * 16000), b = Math.min(pcm.length, Math.ceil(d.t[1] * 16000));
+      if (b - a < 800) return Promise.resolve();
+      const buf = audioCtx().createBuffer(1, b - a, 16000);
+      buf.copyToChannel(pcm.slice(a, b), 0);
+      return playBuffer(buf, 1.6);
+    }catch(err){ return Promise.resolve(); }
   }
 
   // الآية كاملة بصوت الشيخ مشاري العفاسي
@@ -864,7 +898,7 @@
 
   // ---------- التحكم ----------
   const stopAll = () => { if (live) stopMic(); stopReview(); $("list").innerHTML = ""; $("cmp").hidden = true; };
-  $("rec").addEventListener("click", () => { if (finishing) return; live ? finish() : startLive(); });
+  $("rec").addEventListener("click", () => { audioCtx(); if (finishing) return; live ? finish() : startLive(); });
   $("prev").addEventListener("click", () => { stopAll(); loadPage(pageNo - 1); });
   $("nextp").addEventListener("click", () => { stopAll(); loadPage(pageNo + 1); });
   $("pg").addEventListener("change", () => { stopAll(); loadPage(+$("pg").value); });
