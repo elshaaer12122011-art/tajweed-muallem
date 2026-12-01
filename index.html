@@ -67,7 +67,7 @@
   #lib{position:fixed;inset:0;z-index:20;background:var(--paper);display:flex;flex-direction:column}
   #lib[hidden]{display:none}
   .libTop{display:flex;gap:8px;align-items:center;padding:8px 10px;background:var(--frame)}
-  .libTabs{display:flex;gap:6px;flex:1;overflow-x:auto}
+  .libTabs{display:flex;gap:6px;flex:1;flex-wrap:wrap}
   .libTabs button{flex:none;min-height:40px;padding:0 12px;border-radius:20px;border:1px solid #fff6;background:transparent;color:#fff;font:700 15px Amiri,system-ui}
   .libTabs button.on{background:#fff;color:var(--frame)}
   #libClose{min-width:44px;min-height:40px;border:0;border-radius:8px;background:#ffffff22;color:#fff;font-size:18px}
@@ -936,6 +936,8 @@
 
   // ---------- المتون ----------
   let MUTUN = null, libKey = null;
+  const SHORT = {tuhfa: "تحفة الأطفال", jazariyya: "المقدمة الجزرية"};
+  const shortName = m => SHORT[m.key] || m.title.split(" (")[0];
   async function loadMutun(){
     if (MUTUN) return MUTUN;
     try{ const r = await fetch("/mutun"); MUTUN = await r.json(); }catch(e){ MUTUN = []; }
@@ -996,7 +998,7 @@
     if (curErr !== e || !vs.length) return;
     for (const v of vs){
       const div = document.createElement("div");
-      const t = document.createElement("b"); t.textContent = "📜 " + v.title.split(" (")[0].split(" في ")[0] + ` (${ar(v.n)}): `;
+      const t = document.createElement("b"); t.textContent = "📜 " + (SHORT[v.key] || v.title) + ` (${ar(v.n)}): `;
       const bt = document.createElement("span"); bt.className = "bt"; bt.textContent = `${v.a} … ${v.b}`;
       div.append(t, bt);
       div.addEventListener("click", () => openLib(v.key, v.n));
@@ -1013,7 +1015,7 @@
     libKey = key || libKey || list[0].key;
     for (const m of list){
       const b = document.createElement("button");
-      b.textContent = m.title.split(" (")[0].split(" في ")[0];
+      b.textContent = shortName(m);
       b.className = m.key === libKey ? "on" : "";
       b.addEventListener("click", () => openLib(m.key));
       tabs.appendChild(b);
