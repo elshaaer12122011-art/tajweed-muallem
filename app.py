@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+import urllib.request
 import wave
 
 import numpy as np
@@ -69,6 +70,45 @@ def voice(name: str):
     if not VOICE_RE.match(name) or not os.path.isfile(path):
         return JSONResponse({"error": "not found"}, status_code=404)
     return FileResponse(path)
+
+
+PAGE_CACHE = {}
+
+
+def _get_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "tajweed-muallem"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def page_keys(n):
+    """أرقام (السورة، الآية) في صفحة المصحف رقم n (مصحف المدينة)."""
+    try:
+        d = _get_json(f"https://api.alquran.cloud/v1/page/{n}/quran-uthmani")
+        return [(a["surah"]["number"], a["numberInSurah"]) for a in d["data"]["ayahs"]]
+    except Exception:
+        d = _get_json(f"https://api.quran.com/api/v4/verses/by_page/{n}?per_page=50")
+        return [tuple(int(x) for x in v["verse_key"].split(":")) for v in d["verses"]]
+
+
+@app.get("/page")
+def page(n: int):
+    if not 1 <= n <= 604:
+        return JSONResponse({"error": "رقم الصفحة من 1 لـ 604"}, status_code=400)
+    if n not in PAGE_CACHE:
+        try:
+            keys = page_keys(n)
+        except Exception:
+            return JSONResponse({"error": "مش قادر أجيب الصفحة دلوقتي، جرّب تاني"}, status_code=502)
+        verses = []
+        for s, a in keys:
+            if a == 1 and s not in (1, 9):
+                # البسملة قبل السورة: بتتصحح على البسملة (الفاتحة آية 1)
+                verses.append({"sura": 1, "aya": 1, "basmala": True, "of": s,
+                               "words": ayah_words(1, 1)})
+            verses.append({"sura": s, "aya": a, "words": ayah_words(s, a)})
+        PAGE_CACHE[n] = {"page": n, "verses": verses}
+    return PAGE_CACHE[n]
 
 
 @app.get("/health")
