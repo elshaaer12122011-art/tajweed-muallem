@@ -915,3 +915,96 @@ def review(sid: str = Form(...)):
     except Exception as e:
         err = "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]
         return JSONResponse({"error": "حصل خطأ في المراجعة", "details": err}, status_code=500)
+
+
+
+# ================= المتون =================
+# النص بينزل حرفيًا من مشروع OpenITI (منقول من المكتبة الشاملة) وقت بناء السيرفر،
+# ومش مكتوب يدويًا، علشان يبقى زي الأصل بالظبط.
+MUTUN = {
+    "tuhfa": {
+        "title": "تحفة الأطفال والغلمان في تجويد القرآن",
+        "author": "سليمان الجمزوري (ت 1198 هـ)",
+        "url": "https://raw.githubusercontent.com/OpenITI/1225AH/master/data/1208SulaymanJamzuriAffandi/"
+               "1208SulaymanJamzuriAffandi.TuhfatAtfal/1208SulaymanJamzuriAffandi.TuhfatAtfal.JK000963-ara1",
+    },
+    "jazariyya": {
+        "title": "المقدمة فيما يجب على قارئ القرآن أن يعلمه (الجزرية)",
+        "author": "ابن الجزري (ت 833 هـ)",
+        "url": "https://raw.githubusercontent.com/OpenITI/0850AH/master/data/0833IbnJazari/"
+               "0833IbnJazari.ManzumaJazariyya/0833IbnJazari.ManzumaJazariyya.Shamela0012093-ara1",
+    },
+}
+MUTUN_DIR = os.environ.get("MUTUN_DIR", "/mutun")
+_MUTUN_CACHE = {}
+_TAGS = re.compile(r"(~~)?Page[VP\d]+|\bms\d+\b|~~")
+
+
+def _matn_raw(key):
+    path = os.path.join(MUTUN_DIR, key + ".txt")
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    txt = urllib.request.urlopen(MUTUN[key]["url"], timeout=20).read().decode("utf-8")
+    try:
+        os.makedirs(MUTUN_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(txt)
+    except Exception:
+        pass
+    return txt
+
+
+def parse_matn(txt):
+    """يحوّل ملف OpenITI لأبواب وأبيات (صدر/عجز)."""
+    if "#META#Header#End#" in txt:
+        txt = txt.split("#META#Header#End#", 1)[1]
+    sections, cur, n = [], None, 0
+    for raw in txt.splitlines():
+        line = _TAGS.sub(" ", raw).strip()
+        if not line:
+            continue
+        is_head = line.startswith("###") or line.lstrip("# ").startswith("|")
+        body = line.lstrip("#").strip()
+        if is_head:
+            title = re.sub(r"^[\s|$]*(\d+\s*-\s*)?", "", body).strip(" |$")
+            if title:
+                cur = {"title": title, "verses": []}
+                sections.append(cur)
+            continue
+        body = body.strip()
+        if body.startswith("(") and body.endswith(")"):
+            body = body[1:-1]
+        parts = None
+        if "%" in body:
+            parts = body.split("%", 1)
+        elif " ... " in body or "..." in body:
+            parts = re.split(r"\s*\.\.\.\s*", body, maxsplit=1)
+        if not parts or len(parts) != 2:
+            continue
+        a, b = (re.sub(r"\s+", " ", p).strip(" ()") for p in parts)
+        if not a or not b:
+            continue
+        if cur is None:
+            cur = {"title": "المقدمة", "verses": []}
+            sections.append(cur)
+        n += 1
+        cur["verses"].append({"n": n, "a": a, "b": b})
+    return [x for x in sections if x["verses"]], n
+
+
+@app.get("/mutun")
+def mutun():
+    out = []
+    for key, meta in MUTUN.items():
+        if key not in _MUTUN_CACHE:
+            try:
+                secs, n = parse_matn(_matn_raw(key))
+                _MUTUN_CACHE[key] = {"key": key, "title": meta["title"], "author": meta["author"],
+                                     "source": "OpenITI / المكتبة الشاملة", "count": n, "sections": secs}
+            except Exception as e:
+                traceback.print_exc()
+                out.append({"key": key, "title": meta["title"], "author": meta["author"], "error": str(e)})
+                continue
+        out.append(_MUTUN_CACHE[key])
+    return out

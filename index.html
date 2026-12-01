@@ -61,6 +61,27 @@
   .cb button{flex:1;min-height:44px;border-radius:10px;font:700 16px Amiri,system-ui;cursor:pointer;
              border:1px solid var(--frame);background:var(--paper);color:var(--ink)}
   #bRight{background:var(--frame);color:#fff}
+  .cm{margin:4px 0 6px;padding:6px 8px;border-radius:8px;background:#1f5c3a14;cursor:pointer;font-size:14px;line-height:1.7}
+  .cm b{color:var(--frame)} @media (prefers-color-scheme:dark){.cm b{color:var(--gold)}}
+  .cm .bt{font-family:"Amiri Quran",Amiri,serif;font-size:16px}
+  #lib{position:fixed;inset:0;z-index:20;background:var(--paper);display:flex;flex-direction:column}
+  #lib[hidden]{display:none}
+  .libTop{display:flex;gap:8px;align-items:center;padding:8px 10px;background:var(--frame)}
+  .libTabs{display:flex;gap:6px;flex:1;overflow-x:auto}
+  .libTabs button{flex:none;min-height:40px;padding:0 12px;border-radius:20px;border:1px solid #fff6;background:transparent;color:#fff;font:700 15px Amiri,system-ui}
+  .libTabs button.on{background:#fff;color:var(--frame)}
+  #libClose{min-width:44px;min-height:40px;border:0;border-radius:8px;background:#ffffff22;color:#fff;font-size:18px}
+  .libBody{flex:1;overflow-y:auto;padding:12px 14px 40px;max-width:720px;margin:auto;width:100%}
+  .libHead h2{margin:4px 0 0;font-size:22px;color:var(--frame);text-align:center}
+  .libHead p{margin:2px 0 10px;text-align:center;font-size:14px;opacity:.8}
+  .libSec{margin:18px 0 6px;text-align:center;font-weight:700;color:var(--gold);font-size:18px;border-bottom:1px solid var(--gold);padding-bottom:4px}
+  .bayt{display:grid;grid-template-columns:2em minmax(0,1fr) minmax(0,1fr);gap:4px 12px;padding:6px 4px;border-radius:8px;
+        font-family:"Amiri Quran",Amiri,serif;font-size:19px;line-height:1.9}
+  .bayt .no{color:var(--gold);font-family:Amiri,serif;font-size:14px;align-self:center}
+  .bayt .b2{text-align:left}
+  .bayt.hit{background:var(--cur);outline:2px solid var(--gold)}
+  @media (max-width:520px){.bayt{grid-template-columns:2em minmax(0,1fr)}.bayt .b2{grid-column:2;text-align:left}}
+  .libNote{margin-top:24px;font-size:13px;opacity:.75;text-align:center}
   details{font-size:12px;margin-top:4px}
   .copy{min-height:40px;padding:0 14px;border-radius:8px;border:1px solid var(--frame);background:var(--frame);color:#fff;font:700 15px Amiri,system-ui;margin:4px 0}
   pre{white-space:pre-wrap;direction:ltr;text-align:left;max-height:160px;overflow:auto;font-size:11px}
@@ -73,6 +94,15 @@
   <select id="surah" aria-label="السورة"></select>
   <input id="pg" type="number" min="1" max="604" value="1" aria-label="رقم الصفحة">
   <button id="nextp" aria-label="الصفحة التالية">‹</button>
+  <button id="libBtn" aria-label="المتون" title="المتون">📜</button>
+</div>
+
+<div id="lib" hidden>
+  <div class="libTop">
+    <div class="libTabs" id="libTabs"></div>
+    <button id="libClose" aria-label="إغلاق">✕</button>
+  </div>
+  <div class="libBody" id="libBody"><div class="msg">جاري تحميل المتون...</div></div>
 </div>
 
 <div class="sheet">
@@ -90,6 +120,7 @@
   </div>
   <div id="cmp" hidden>
     <div class="cw"><b id="cWord"></b><span class="cr" id="cRule"></span></div>
+    <div id="cMatn" class="cm" hidden></div>
     <div class="cb">
       <button id="bMine">🔊 قراءتك</button>
       <button id="bRight">✓ الصح</button>
@@ -787,6 +818,7 @@
 
   function showReview(j){
     errs = [];
+    const flat = [];
     document.querySelectorAll(".v.cur").forEach(e => e.classList.remove("cur"));
     let read = 0;
     const readIdx = j.verses.filter(x => x.read).map(x => x.i);
@@ -805,6 +837,7 @@
       const map = vr.words.length === v.words.length ? vr.words.map((_, n) => n) : mapWords(spans, v.words, vr.words);
       let has = false;
       vr.words.forEach((d, n) => {
+        if (!d.unread && d.seg != null && d.t) flat.push({vi: vr.i, wi: map[n], d});
         if (d.unread){ has = true; return; }
         if (d.ok && !d.notes.length) return;
         has = true;
@@ -813,6 +846,14 @@
         errs.push({vi: vr.i, wi: map[n], d});
       });
       if (!has) el.classList.add("done");
+    }
+    for (const e of errs){
+      const k = flat.findIndex(x => x.vi === e.vi && x.wi === e.wi);
+      if (k < 0 || !e.d.t) continue;
+      const prev = flat[k - 1], next = flat[k + 1], seg = e.d.seg;
+      const t0 = prev && prev.d.seg === seg ? prev.d.t[0] : e.d.t[0];
+      const t1 = next && next.d.seg === seg ? next.d.t[1] : e.d.t[1];
+      e.ctx = [t0, t1];
     }
     const box = $("list"); box.innerHTML = "";
     if (!errs.length){
@@ -860,7 +901,8 @@
     if (hiBuf && reviewAt[d.seg] != null){
       try{
         const sr = hiBuf.buf.sampleRate, src = hiBuf.buf.getChannelData(0);
-        const t0 = reviewAt[d.seg] + d.t[0] + hiBuf.offset, t1 = reviewAt[d.seg] + d.t[1] + hiBuf.offset;
+        const span = e.ctx || d.t;
+        const t0 = reviewAt[d.seg] + span[0] + hiBuf.offset, t1 = reviewAt[d.seg] + span[1] + hiBuf.offset;
         const a = Math.max(0, Math.floor(t0 * sr)), b = Math.min(src.length, Math.ceil(t1 * sr));
         if (b - a > sr * 0.1){
           const slice = src.slice(a, b);
@@ -877,7 +919,8 @@
       }catch(err){}
     }
     try{
-      const a = Math.floor(d.t[0] * 16000), b = Math.min(pcm.length, Math.ceil(d.t[1] * 16000));
+      const span = e.ctx || d.t;
+      const a = Math.floor(span[0] * 16000), b = Math.min(pcm.length, Math.ceil(span[1] * 16000));
       if (b - a < 800) return Promise.resolve();
       const buf = audioCtx().createBuffer(1, b - a, 16000);
       buf.copyToChannel(pcm.slice(a, b), 0);
@@ -891,6 +934,117 @@
     return playUrl(`https://everyayah.com/data/Alafasy_128kbps/${p(v.sura)}${p(v.aya)}.mp3`).catch(() => {});
   }
 
+  // ---------- المتون ----------
+  let MUTUN = null, libKey = null;
+  async function loadMutun(){
+    if (MUTUN) return MUTUN;
+    try{ const r = await fetch("/mutun"); MUTUN = await r.json(); }catch(e){ MUTUN = []; }
+    return MUTUN;
+  }
+  const normA = t => String(t).replace(/[\u064B-\u065F\u0670\u0640]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي");
+  // كلمات كل حكم (بعد شيل التشكيل وأدوات زي و/ف/ب/ال)
+  const RULE_WORDS = {
+    v_ikhfa:   ["اخفاء", "اخفا", "يخفي", "تخفي", "مخفاه", "اخف"],
+    v_idgham:  ["ادغام", "يدغم", "ادغم", "مدغم", "تدغم", "ادغاما"],
+    v_iqlab:   ["اقلاب", "قلب", "يقلب"],
+    v_izhar:   ["اظهار", "اظهر", "يظهر", "مظهر", "اظهارا"],
+    v_ghunna:  ["غنه", "غنا"],
+    v_qalqala: ["قلقله", "قلقلا", "قطب"],
+    v_madd:    ["مد", "مدا", "ممدود", "مدود", "يمد", "تمد", "طول"],
+    v_waqf:    ["وقف", "الوقف", "قف", "يوقف"],
+    makharij:  ["مخارج", "مخرج", "صفات", "صفاتها", "حروف"],
+    shadda:    ["شدد", "مشدد", "تشديد", "مشددا", "شديد"],
+  };
+  const PREFER = {v_ikhfa: "tuhfa", v_idgham: "tuhfa", v_iqlab: "tuhfa", v_izhar: "tuhfa", v_ghunna: "tuhfa", v_madd: "tuhfa",
+                  v_qalqala: "jazariyya", v_waqf: "jazariyya", makharij: "jazariyya", shadda: "jazariyya"};
+  function ruleOf(d){
+    const k = tip(d), t = [...d.notes, ...d.madd].join(" ");
+    if (k !== "v_word" && k !== "v_general") return k;
+    if (/بدل/.test(t)) return "makharij";
+    if (/الشد|مشدد/.test(t)) return "shadda";
+    return null;
+  }
+  function tokenHit(tok, words){
+    const vars = [tok, tok.replace(/^[وفبلك]/, ""), tok.replace(/^[وفبلك]?ال/, ""), tok.replace(/^[وفبلك]?لل/, "")];
+    return vars.some(v => words.includes(v));
+  }
+  async function versesFor(d){
+    const rule = ruleOf(d);
+    if (!rule) return [];
+    const words = RULE_WORDS[rule], list = await loadMutun(), hits = [];
+    for (const m of list){
+      if (!m.sections) continue;
+      for (const s of m.sections){
+        const secHit = normA(s.title).split(/\s+/).some(t => tokenHit(t, words));
+        if (rule === "makharij" && !secHit) continue;   // أخطاء الحروف: من باب المخارج والصفات بس
+        for (const v of s.verses){
+          const toks = normA(v.a + " " + v.b).split(/\s+/);
+          const c = toks.filter(t => tokenHit(t, words)).length;
+          if (!c) continue;
+          hits.push({key: m.key, title: m.title, n: v.n, a: v.a, b: v.b,
+                     score: c + (secHit ? 2 : 0) + (PREFER[rule] === m.key ? 1.5 : 0)});
+        }
+      }
+    }
+    return hits.sort((x, y) => y.score - x.score).slice(0, 2);
+  }
+
+  async function showMatnFor(e){
+    const box = $("cMatn");
+    box.hidden = true; box.innerHTML = "";
+    const vs = await versesFor(e.d);
+    if (curErr !== e || !vs.length) return;
+    for (const v of vs){
+      const div = document.createElement("div");
+      const t = document.createElement("b"); t.textContent = "📜 " + v.title.split(" (")[0].split(" في ")[0] + ` (${ar(v.n)}): `;
+      const bt = document.createElement("span"); bt.className = "bt"; bt.textContent = `${v.a} … ${v.b}`;
+      div.append(t, bt);
+      div.addEventListener("click", () => openLib(v.key, v.n));
+      box.appendChild(div);
+    }
+    box.hidden = false;
+  }
+
+  async function openLib(key, n){
+    $("lib").hidden = false;
+    const list = await loadMutun();
+    const tabs = $("libTabs"); tabs.innerHTML = "";
+    if (!list.length){ $("libBody").innerHTML = '<div class="msg">مقدرتش أحمّل المتون، جرّب تاني</div>'; return; }
+    libKey = key || libKey || list[0].key;
+    for (const m of list){
+      const b = document.createElement("button");
+      b.textContent = m.title.split(" (")[0].split(" في ")[0];
+      b.className = m.key === libKey ? "on" : "";
+      b.addEventListener("click", () => openLib(m.key));
+      tabs.appendChild(b);
+    }
+    const m = list.find(x => x.key === libKey) || list[0];
+    const body = $("libBody"); body.innerHTML = "";
+    const head = document.createElement("div"); head.className = "libHead";
+    const h2 = document.createElement("h2"); h2.textContent = m.title;
+    const p = document.createElement("p"); p.textContent = m.author + (m.count ? ` · ${ar(m.count)} بيتًا` : "");
+    head.append(h2, p); body.appendChild(head);
+    if (m.error){ const er = document.createElement("div"); er.className = "msg"; er.textContent = "المتن ده ماتحمّلش دلوقتي"; body.appendChild(er); return; }
+    let target = null;
+    for (const s of m.sections){
+      const sh = document.createElement("div"); sh.className = "libSec"; sh.textContent = s.title; body.appendChild(sh);
+      for (const v of s.verses){
+        const row = document.createElement("div"); row.className = "bayt" + (v.n === n ? " hit" : "");
+        const no = document.createElement("span"); no.className = "no"; no.textContent = ar(v.n);
+        const a = document.createElement("span"); a.textContent = v.a;
+        const b = document.createElement("span"); b.className = "b2"; b.textContent = v.b;
+        row.append(no, a, b); body.appendChild(row);
+        if (v.n === n) target = row;
+      }
+    }
+    const note = document.createElement("div"); note.className = "libNote";
+    note.textContent = "النص منقول كما هو من " + (m.source || "المصدر") + "، ويُستحسن ضبطه ومراجعته مع شيخ متقن.";
+    body.appendChild(note);
+    if (target) setTimeout(() => target.scrollIntoView({block: "center"}), 50); else body.scrollTop = 0;
+  }
+  $("libBtn").addEventListener("click", () => openLib());
+  $("libClose").addEventListener("click", () => { $("lib").hidden = true; });
+
   let curErr = null;
   function showCmp(e){
     curErr = e;
@@ -898,6 +1052,7 @@
     $("cWord").textContent = verses[e.vi].words[e.wi] || e.d.word;
     $("cRule").textContent = [...e.d.notes, ...e.d.madd].join(" · ") || "خطأ في الكلمة";
     $("bMine").disabled = !(e.d.seg != null && e.d.t);
+    showMatnFor(e);
   }
   let lastReview = null;
   $("where").addEventListener("click", () => {
