@@ -170,24 +170,311 @@ async def check(audio: UploadFile = File(...), sura: int = Form(...), aya: int =
             os.remove(src)
 
 
-# ================= مراجعة الصفحة كاملة =================
-# الموبايل بيبعت صوتك مقطّع عند كل وقفة (/hear) وانت بتقرأ،
-# والسيرفر يحلل كل مقطع فورًا. ولما تخلص، /review يطابق المقاطع بالآيات ويطلّع كل الأخطاء.
 
+
+# ================= مراجعة الصفحة كاملة =================
+# - الموبايل بيقطّع صوتك عند الوقفات، ويشغّل الموديل بنفسه (onnxruntime-web).
+# - السيرفر بيجهّز مدخلات الموديل (/prep) ويفك مخرجاته ويطبّق أحكام التجويد (/fin).
+# - المطابقة بين المقاطع والآيات بتحصل أول بأول وانت بتقرأ، و/review بيقفلها.
+# - لو الموبايل ماقدرش يشغّل الموديل، /hear بيشغّله على السيرفر.
+
+import io  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
+import uuid  # noqa: E402
 
-SESS = {}
-SESS_LOCK = threading.Lock()
+import onnxruntime as ort  # noqa: E402
+from fastapi import Request  # noqa: E402
+from fastapi.responses import Response  # noqa: E402
+
 SR = 16000
 MAX_MODEL_SEC = 29
+SESS = {}
+SESS_LOCK = threading.Lock()
+PREP = {}  # token -> {"samples", "names", "t"}
+
+# ---------- اعتراض onnxruntime: نجيب المدخلات ونحقن المخرجات ----------
+_TL = threading.local()
+_ORIG_RUN = ort.InferenceSession.run
+MODEL_INFO = {"path": None}
 
 
-def _clean_sessions():
+class _Captured(BaseException):  # BaseException علشان مايتمسكش جوه كود الموديل
+    def __init__(self, feeds, names):
+        self.feeds, self.names = feeds, names
+
+
+def _patched_run(self, output_names, input_feed, run_options=None):
+    mode = getattr(_TL, "mode", None)
+    if MODEL_INFO["path"] is None:
+        MODEL_INFO["path"] = getattr(self, "_model_path", None)
+    names = list(output_names) if output_names else [o.name for o in self.get_outputs()]
+    if mode == "capture":
+        raise _Captured({k: np.asarray(v) for k, v in input_feed.items()}, names)
+    if mode == "inject" and getattr(_TL, "outputs", None) is not None:
+        outs = _TL.outputs
+        _TL.outputs = None
+        return [outs[n] for n in names]
+    return _ORIG_RUN(self, output_names, input_feed, run_options)
+
+
+ort.InferenceSession.run = _patched_run
+
+
+def _model_path():
+    if MODEL_INFO["path"] is None:
+        try:
+            hear(np.zeros(SR, dtype=np.float32), riwaya="hafs")
+        except Exception:
+            pass
+    p = MODEL_INFO["path"]
+    if p and not os.path.isabs(p):
+        p = os.path.join(MODEL_DIR, p)
+    if not p or not os.path.isfile(p):
+        cands = sorted(
+            [os.path.join(MODEL_DIR, "onnx", f) for f in os.listdir(os.path.join(MODEL_DIR, "onnx"))
+             if f.endswith(".onnx")],
+            key=lambda f: ("int8" not in f, f))
+        p = cands[0] if cands else None
+    return p
+
+
+@app.get("/model.onnx")
+def model_file():
+    p = _model_path()
+    if not p:
+        return JSONResponse({"error": "model not found"}, status_code=404)
+    return FileResponse(p, media_type="application/octet-stream",
+                        headers={"Cache-Control": "public, max-age=31536000"})
+
+
+# ---------- قراءة الصوت ----------
+def read_wav_bytes(data):
+    """الموبايل بيبعت WAV جاهز 16k mono، فبنقراه على طول من غير ffmpeg."""
+    try:
+        with wave.open(io.BytesIO(data)) as f:
+            if f.getframerate() == SR and f.getnchannels() == 1 and f.getsampwidth() == 2:
+                return np.frombuffer(f.readframes(f.getnframes()), "<i2").astype(np.float32) / 32768
+    except Exception:
+        pass
+    src = tempfile.NamedTemporaryFile(suffix=".audio", delete=False).name
+    try:
+        with open(src, "wb") as f:
+            f.write(data)
+        return to_wav16k(src)
+    finally:
+        os.remove(src)
+
+
+# ---------- تغليف التنسورات (binary) ----------
+def pack(header, arrays):
+    blobs, metas, off = [], [], 0
+    for name, a in arrays:
+        orig = str(a.dtype)
+        if a.dtype == np.float32 or a.dtype == np.float64:
+            b = a.astype(np.float16).tobytes(); dt = "float16"; orig = "float32"
+        elif a.dtype == np.int64:
+            b = a.astype(np.int32).tobytes(); dt = "int32"
+        else:
+            b = a.tobytes(); dt = str(a.dtype)
+        metas.append({"name": name, "dtype": dt, "orig": orig, "shape": list(a.shape), "offset": off, "bytes": len(b)})
+        blobs.append(b); off += len(b)
+    header = dict(header, tensors=metas)
+    hb = json.dumps(header).encode("utf-8")
+    return len(hb).to_bytes(4, "little") + hb + b"".join(blobs)
+
+
+def unpack(meta, raw):
+    out = {}
+    for m in meta:
+        b = raw[m["offset"]: m["offset"] + m["bytes"]]
+        a = np.frombuffer(b, dtype=np.dtype(m["dtype"])).reshape(m["shape"])
+        if m.get("orig") and m["orig"] != m["dtype"]:
+            a = a.astype(np.dtype(m["orig"]))
+        out[m["name"]] = a
+    return out
+
+
+# ---------- الجلسات ----------
+def _clean():
     now = time.time()
     with SESS_LOCK:
         for k in [k for k, v in SESS.items() if now - v["t"] > 1800]:
             del SESS[k]
+        for k in [k for k, v in PREP.items() if now - v["t"] > 600]:
+            del PREP[k]
+
+
+def _sess(sid):
+    with SESS_LOCK:
+        s = SESS.get(sid)
+        if s:
+            s["t"] = time.time()
+        return s
+
+
+@app.post("/begin")
+def begin(sid: str = Form(...), page_no: int = Form(...), start: int = Form(0)):
+    _clean()
+    pg = page(page_no)
+    if isinstance(pg, JSONResponse):
+        return pg
+    n = len(pg["verses"])
+    with SESS_LOCK:
+        SESS[sid] = {"t": time.time(), "page_no": page_no, "verses": pg["verses"],
+                     "samples": {}, "segs": {}, "pairs": {}, "pending_pairs": set(),
+                     "i": 0, "p": max(0, min(start, n - 1)), "out": {}, "lock": threading.Lock(),
+                     "stats": {"server_ms": 0, "segs": 0}}
+    return {"ok": True, "verses": n}
+
+
+def _samples_for(s, kind, i, j):
+    if kind == "pair":
+        return np.concatenate([s["samples"][i], s["samples"][j]])
+    return s["samples"][i]
+
+
+# ---------- 1) تجهيز مدخلات الموديل ----------
+@app.post("/prep")
+async def prep(request: Request):
+    t0 = time.time()
+    form = await request.form()
+    sid, kind = form["sid"], form.get("kind", "seg")
+    i, j = int(form.get("i", 0)), int(form.get("j", -1))
+    s = _sess(sid)
+    if not s:
+        return JSONResponse({"error": "الجلسة انتهت، ابدأ تاني"}, status_code=400)
+    if kind == "seg":
+        data = await form["audio"].read()
+        smp = read_wav_bytes(data)[: MAX_MODEL_SEC * SR]
+        s["samples"][i] = smp
+    smp = _samples_for(s, kind, i, j)
+    _TL.mode = "capture"
+    try:
+        hear(smp, riwaya="hafs")
+        return JSONResponse({"error": "capture failed"}, status_code=500)
+    except _Captured as c:
+        token = uuid.uuid4().hex
+        PREP[token] = {"sid": sid, "kind": kind, "i": i, "j": j, "names": c.names, "t": time.time()}
+        body = pack({"token": token, "outputs": c.names, "ms": int((time.time() - t0) * 1000)},
+                    list(c.feeds.items()))
+        return Response(body, media_type="application/octet-stream")
+    except Exception as e:
+        err = "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]
+        return JSONResponse({"error": "prep failed", "details": err}, status_code=500)
+    finally:
+        _TL.mode = None
+
+
+def _store(s, kind, i, j, h):
+    with s["lock"]:
+        if kind == "pair":
+            s["pairs"][(i, j)] = h
+            s["pending_pairs"].discard((i, j))
+        else:
+            s["segs"][i] = h
+        _step(s, final=False)
+
+
+# ---------- 2) فك مخرجات الموديل اللي اتشغّل على الموبايل ----------
+@app.post("/fin")
+async def fin(request: Request):
+    t0 = time.time()
+    form = await request.form()
+    token = form["token"]
+    job = PREP.pop(token, None)
+    if not job:
+        return JSONResponse({"error": "token expired"}, status_code=400)
+    s = _sess(job["sid"])
+    if not s:
+        return JSONResponse({"error": "الجلسة انتهت"}, status_code=400)
+    try:
+        meta = json.loads(form["meta"])
+        raw = await form["data"].read()
+        outs = unpack(meta, raw)
+        smp = _samples_for(s, job["kind"], job["i"], job["j"])
+        _TL.mode, _TL.outputs = "inject", outs
+        h = hear(smp, riwaya="hafs")
+    except Exception as e:
+        err = "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]
+        return JSONResponse({"error": "fin failed", "details": err}, status_code=500)
+    finally:
+        _TL.mode, _TL.outputs = None, None
+    _store(s, job["kind"], job["i"], job["j"], h)
+    ms = int((time.time() - t0) * 1000)
+    s["stats"]["server_ms"] += ms
+    return {"ok": True, "ms": ms, "aligned": s["p"]}
+
+
+# ---------- احتياطي: الموديل على السيرفر ----------
+@app.post("/hear")
+async def hear_segment(request: Request):
+    t0 = time.time()
+    form = await request.form()
+    sid, kind = form["sid"], form.get("kind", "seg")
+    i, j = int(form.get("i", 0)), int(form.get("j", -1))
+    s = _sess(sid)
+    if not s:
+        return JSONResponse({"error": "الجلسة انتهت، ابدأ تاني"}, status_code=400)
+    try:
+        if kind == "seg" and "audio" in form:
+            smp = read_wav_bytes(await form["audio"].read())[: MAX_MODEL_SEC * SR]
+            s["samples"][i] = smp
+        h = hear(_samples_for(s, kind, i, j), riwaya="hafs")
+    except Exception as e:
+        err = "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]
+        return JSONResponse({"error": "حصل خطأ في تحليل المقطع", "details": err}, status_code=500)
+    _store(s, kind, i, j, h)
+    ms = int((time.time() - t0) * 1000)
+    s["stats"]["server_ms"] += ms
+    return {"ok": True, "ms": ms, "aligned": s["p"]}
+
+
+# ---------- 3) المطابقة بين المقاطع والآيات ----------
+_EXTRA_RE = re.compile(r"^\s*زيادة\s*[:：]\s*(.+?)\s*$")
+_HARAKAT = re.compile(r"[ً-ْٰ۟-ۭـ]")
+
+
+def _bleed_fix(res):
+    """أول حرف من الآية اللي بعدها ممكن يدخل في آخر الآية؛ نشيل الزيادة الصغيرة دي."""
+    if not res:
+        return res
+    last = res[-1]
+    keep = []
+    dropped = False
+    for n in last["notes"]:
+        m = _EXTRA_RE.match(n)
+        if m and len(_HARAKAT.sub("", m.group(1)).replace(" ", "")) <= 2:
+            dropped = True
+            continue
+        keep.append(n)
+    if dropped:
+        last = dict(last, notes=keep)
+        if not keep and not last["ok"]:
+            last["ok"] = True
+        res = res[:-1] + [last]
+    return res
+
+
+def _letters(t):
+    return len(_HARAKAT.sub("", t).replace(" ", ""))
+
+
+def _run(words, h):
+    heard, probs, times = h
+    ref = imam.recited(words, heard, riwaya="hafs")
+    res = [_fmt(w) for w in imam.listen(
+        ref, heard, heard_probs=probs, heard_times=times,
+        min_prob=0.3, min_prob_jali=0.7, langs=("ar",),
+    )]
+    res = _bleed_fix(res)
+    # النقط: كلمة صح = 1، صح بملاحظة = نص، غلط = صفر
+    # وأي كلام زيادة بيتخصم على قد طوله، علشان آيتين اتقروا مع بعض مايتحسبوش آية واحدة
+    pts = sum(1 if d["ok"] and not d["notes"] else 0.5 if d["ok"] else 0 for d in res)
+    extra = sum(_letters(m.group(1)) for d in res for n in d["notes"] for m in [_EXTRA_RE.match(n)] if m)
+    total = max(1, sum(_letters(w) for w in words))
+    score = pts / max(len(words), len(res), 1) - extra / total
+    return score, res
 
 
 def _fmt(w):
@@ -199,125 +486,185 @@ def _fmt(w):
     }
 
 
-@app.post("/hear")
-async def hear_segment(audio: UploadFile = File(...), sid: str = Form(...), idx: int = Form(...)):
-    _clean_sessions()
-    src = tempfile.NamedTemporaryFile(suffix=".audio", delete=False).name
-    try:
-        with open(src, "wb") as f:
-            f.write(await audio.read())
-        samples = to_wav16k(src)
-        samples = samples[: MAX_MODEL_SEC * SR]
-        h = hear(samples, riwaya="hafs")
-        with SESS_LOCK:
-            s = SESS.setdefault(sid, {"segs": {}, "t": time.time()})
-            s["segs"][idx] = {"samples": samples, "h": h}
-            s["t"] = time.time()
-        return {"ok": True, "sec": round(len(samples) / SR, 1)}
-    except Exception as e:
-        err = "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]
-        return JSONResponse({"error": "حصل خطأ في تحليل المقطع", "details": err}, status_code=500)
-    finally:
-        if os.path.exists(src):
-            os.remove(src)
+def _split(res, groups):
+    """يقسم نتيجة كذا آية اتقروا في نفَس واحد على الآيات."""
+    parts, k, start, g = [], 0, 0, 0
+    for idx, d in enumerate(res):
+        if g < len(groups) - 1:
+            if k < len(groups[g]) and d["word"] == groups[g][k]:
+                k += 1
+            if k == len(groups[g]):
+                parts.append(res[start: idx + 1])
+                start, k, g = idx + 1, 0, g + 1
+    parts.append(res[start:])
+    while len(parts) < len(groups):
+        parts.append([])
+    return parts
 
 
-def _run(words, h):
-    heard, probs, times = h
-    ref = imam.recited(words, heard, riwaya="hafs")
-    res = [_fmt(w) for w in imam.listen(
-        ref, heard, heard_probs=probs, heard_times=times,
-        min_prob=0.3, min_prob_jali=0.7, langs=("ar",),
-    )]
-    # كلمة صح = 1، صح بس عليها ملاحظة (زي زيادة كلام) = نص، غلط = صفر
-    pts = sum(1 if d["ok"] and not d["notes"] else 0.5 if d["ok"] else 0 for d in res)
-    return pts / max(len(words), len(res), 1), res
+def _heard_letters(h):
+    heard = h[0]
+    if isinstance(heard, (list, tuple)):
+        heard = "".join(str(x) for x in heard)
+    return max(1, _letters(str(heard)))
 
 
-def _split(res, first_words):
-    """يقسم نتيجة آيتين متقريين مع بعض لآيتين."""
-    k = 0
-    for i, d in enumerate(res):
-        if k < len(first_words) and d["word"] == first_words[k]:
-            k += 1
-        if k == len(first_words):
-            return res[: i + 1], res[i + 1:]
-    n = len(first_words)
-    return res[:n], res[n:]
+def _stream(s):
+    """كل كلمات الصفحة ورا بعض: (رقم الآية، رقم الكلمة في الآية، الكلمة، عدد حروفها)."""
+    if "W" not in s:
+        W, ends = [], set()
+        for a, v in enumerate(s["verses"]):
+            for k, w in enumerate(v["words"]):
+                W.append((a, k, w, _letters(w)))
+            ends.add(len(W))
+        s["W"], s["ends"] = W, ends
+        s["vstart"] = [next(n for n, x in enumerate(W) if x[0] == a) for a in range(len(s["verses"]))]
+    return s["W"], s["ends"]
+
+
+def _ends_for(s, st, est):
+    """نهايات محتملة للمقطع: رؤوس الآيات القريبة من الطول المتوقع + كلمات حوالين التقدير."""
+    W, ends = _stream(s)
+    cum, e_est, out = 0, None, set()
+    for e in range(st + 1, len(W) + 1):
+        cum += W[e - 1][3]
+        if e_est is None and cum >= est:
+            e_est = e
+        if e in ends and 0.45 * est <= cum <= 1.7 * est:
+            out.add(e)
+        if cum > 1.8 * est:
+            break
+    if e_est is None:
+        e_est = len(W)
+    for d in (-2, -1, 0, 1, 2):
+        if st < e_est + d <= len(W):
+            out.add(e_est + d)
+    if not out:
+        out.add(min(len(W), st + 1))
+    return sorted(out, key=lambda e: abs(e - e_est))[:9]
+
+
+def _try(s, st, h, bias):
+    W, ends = _stream(s)
+    est = _heard_letters(h) * s.setdefault("ratio", 1.0)
+    best = None
+    for e in _ends_for(s, st, est):
+        sc, res = _run([x[2] for x in W[st:e]], h)
+        sc += bias + (0.02 if e in ends else 0)
+        if best is None or sc > best[0]:
+            best = (sc, st, e, res)
+        if best[0] >= 0.99 + bias:
+            break  # لقينا تطابق شبه كامل، مفيش داعي نجرّب أكتر
+    return best
+
+
+def _step(s, final):
+    W, ends = _stream(s)
+    segs = s["segs"]
+    s.setdefault("w", s["vstart"][min(s["p"], len(s["verses"]) - 1)])
+    s.setdefault("words_out", {})
+    while s["i"] in segs or (final and s["i"] in s["samples"]):
+        i = s["i"]
+        s["i"] += 1
+        if i not in segs:
+            continue  # مقطع فشل تحليله
+        h, w = segs[i], s["w"]
+        at_end = w >= len(W)
+        a = W[min(w, len(W) - 1)][0]
+        best = (-9, w, w, []) if at_end else _try(s, w, h, 0.0)
+        # القارئ بيعيد كلمة أو اتنين بعد الوقفة: لو أول المقطع فيه "زيادة"، جرّب نبدأ قبلها بكلمة أو اتنين أو تلاتة
+        if not at_end and best[0] < 0.97:
+            lead = best[3][:2]
+            if best[0] < 0.85 or any(_EXTRA_RE.match(n) for d in lead for n in d["notes"]):
+                e0 = best[2]
+                for back in (1, 2, 3):
+                    st = w - back
+                    if st < 0:
+                        break
+                    sc, res = _run([x[2] for x in W[st:e0]], h)
+                    sc += -0.01 * back + (0.02 if e0 in ends else 0)
+                    if sc > best[0] + 0.01:
+                        best = (sc, st, e0, res)
+        if best[0] < 0.85:
+            starts = []
+            if at_end:
+                starts.append((s["vstart"][a], -0.03))          # بعد آخر آية: رجع يعيدها
+            elif W[w][1] > 0:
+                starts.append((s["vstart"][a], -0.03))          # رجع يعيد الآية من أولها
+            for back in (1, 2, 3):
+                if w - back >= 0 and W[w - back][0] == a and (not at_end or back < 3):
+                    starts.append((w - back, -0.02))            # رجع كام كلمة بعد الوقفة
+            if a > 0:
+                starts.append((s["vstart"][a - 1], -0.05))      # رجع للآية اللي فاتت
+            for ahead in (1, 2):
+                if not at_end and a + ahead < len(s["verses"]):
+                    starts.append((s["vstart"][a + ahead], -0.05))  # نطّ آية
+            for st, bias in starts:
+                c = _try(s, st, h, bias)
+                if c and c[0] > best[0] + 0.02:
+                    best = c
+        sc, st, e, res = best
+        if sc < 0.2:
+            continue  # كحة أو كلام مش من الصفحة
+        if len(res) == e - st:
+            for n, d in enumerate(res):
+                s["words_out"][st + n] = d
+        else:
+            k = st
+            for d in res:
+                while k < e and W[k][2] != d["word"]:
+                    k += 1
+                if k < e:
+                    s["words_out"][k] = d
+                    k += 1
+        if sc >= 0.9:
+            span = sum(x[3] for x in W[st:e])
+            s["ratio"] = 0.8 * s["ratio"] + 0.2 * (span / _heard_letters(h))
+        s["w"] = max(s["w"], e) if st >= s["w"] - 3 else e
+    # تجميع النتايج لكل آية
+    out = {}
+    covered = sorted(s["words_out"])
+    if covered:
+        lo, hi = covered[0], covered[-1]
+        for a in range(len(s["verses"])):
+            idx = [n for n, x in enumerate(W) if x[0] == a]
+            got = [n for n in idx if n in s["words_out"]]
+            if not got:
+                continue
+            res = []
+            for n in idx:
+                if n in s["words_out"]:
+                    res.append(s["words_out"][n])
+                elif lo <= n <= hi:
+                    res.append({"word": W[n][2], "ok": False, "madd": [], "notes": ["الكلمة دي ماتقرتش"]})
+                else:
+                    res.append({"word": W[n][2], "ok": True, "madd": [], "notes": [], "unread": True})
+            out[a] = res
+    s["out"] = out
 
 
 @app.post("/review")
-def review(sid: str = Form(...), page_no: int = Form(...), start: int = Form(0)):
+def review(sid: str = Form(...)):
+    t0 = time.time()
+    s = _sess(sid)
+    if not s:
+        return JSONResponse({"error": "الجلسة انتهت، ابدأ تاني"}, status_code=400)
     try:
-        with SESS_LOCK:
-            s = SESS.get(sid)
-        if not s or not s["segs"]:
-            return JSONResponse({"error": "مفيش تسجيل وصل للسيرفر"}, status_code=400)
-        pg = page(page_no)
-        if isinstance(pg, JSONResponse):
-            return pg
-        verses = pg["verses"]
-        segs = [s["segs"][k] for k in sorted(s["segs"])]
-        cache = {}
-
-        def heard_of(i, j):
-            if j == i:
-                return segs[i]["h"]
-            if (i, j) not in cache:
-                cache[(i, j)] = hear(np.concatenate([segs[i]["samples"], segs[j]["samples"]]), riwaya="hafs")
-            return cache[(i, j)]
-
-        out = [None] * len(verses)
-        i, p = 0, max(0, min(start, len(verses) - 1))
-        while i < len(segs) and p < len(verses):
-            w1 = verses[p]["words"]
-            best = ("one",) + _run(w1, heard_of(i, i))
-            if best[1] < 0.85:
-                cands = []
-                if p + 1 < len(verses):
-                    w2 = w1 + verses[p + 1]["words"]
-                    cands.append(("two",) + _run(w2, heard_of(i, i)))
-                if i + 1 < len(segs) and (len(segs[i]["samples"]) + len(segs[i + 1]["samples"])) / SR <= MAX_MODEL_SEC:
-                    cands.append(("merge",) + _run(w1, heard_of(i, i + 1)))
-                if best[1] < 0.4 and p + 1 < len(verses):
-                    cands.append(("skip",) + _run(verses[p + 1]["words"], heard_of(i, i)))
-                for c in cands:
-                    if c[1] > best[1] + 0.05:
-                        best = c
-            kind, score, res = best
-            seg_sec = len(segs[i]["samples"]) / SR
-            if score < 0.2 and seg_sec < 1.5:
-                i += 1  # غالبًا كحة أو صوت جانبي
-                continue
-            if kind == "two":
-                a, b = _split(res, w1)
-                out[p], out[p + 1] = a, b
-                p += 2
-                i += 1
-            elif kind == "skip":
-                out[p + 1] = res  # الآية p اتنطّت
-                p += 2
-                i += 1
-            elif kind == "merge":
-                out[p] = res
-                p += 1
-                i += 2
-            else:
-                out[p] = res
-                p += 1
-                i += 1
-
+        with s["lock"]:
+            _step(s, final=True)
         result, errors = [], 0
-        for k, v in enumerate(verses):
-            r = out[k]
+        for k in range(len(s["verses"])):
+            r = s["out"].get(k)
             if r is None:
                 result.append({"i": k, "read": False})
                 continue
-            errors += sum(1 for d in r if not d["ok"] or d["notes"])
+            errors += sum(1 for d in r if not d.get("unread") and (not d["ok"] or d["notes"]))
             result.append({"i": k, "read": True, "words": r})
+        stats = dict(s["stats"], review_ms=int((time.time() - t0) * 1000),
+                     segments=len(s["samples"]), analysed=len(s["segs"]))
         with SESS_LOCK:
             SESS.pop(sid, None)
-        return {"page": page_no, "errors": errors, "verses": result}
+        return {"page": s["page_no"], "errors": errors, "verses": result, "stats": stats}
     except Exception as e:
         err = "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]
         return JSONResponse({"error": "حصل خطأ في المراجعة", "details": err}, status_code=500)

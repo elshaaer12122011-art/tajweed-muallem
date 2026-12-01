@@ -56,6 +56,7 @@
   details{font-size:12px;margin-top:4px}
   pre{white-space:pre-wrap;direction:ltr;text-align:left;max-height:160px;overflow:auto;font-size:11px}
 </style>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
 </head>
 <body>
 <div class="top">
@@ -248,11 +249,76 @@
     return playUrl(`https://audio.qurancdn.com/wbw/${p(sura)}_${p(aya)}_${p(n)}.mp3`).catch(() => {});
   }
 
+  // ---------- الموديل على الموبايل ----------
+  // الموبايل بيشغّل موديل التجويد بنفسه (أسرع بكتير من السيرفر المجاني)
+  let ortSess = null, ortState = "loading";
+  async function loadModel(){
+    try{
+      if (!window.ort) throw new Error("no ort");
+      ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+      ort.env.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 2);
+      const r = await fetch("/model.onnx");
+      if (!r.ok) throw new Error("model " + r.status);
+      const buf = await r.arrayBuffer();
+      ortSess = await ort.InferenceSession.create(buf, {executionProviders: ["wasm"]});
+      ortState = "ready";
+    }catch(e){
+      ortState = "server";
+      $("err").textContent = "الموديل هيشتغل على السيرفر: " + e; $("dev").hidden = false;
+    }
+    if (!live) $("status").textContent = ortState === "ready"
+      ? "الموديل جاهز على موبايلك. دوس على الآية اللي هتبدأ منها، وبعدين ابدأ"
+      : "دوس على الآية اللي هتبدأ منها، وبعدين ابدأ";
+  }
+
+  function f16to32(u16){
+    const out = new Float32Array(u16.length);
+    for (let i = 0; i < u16.length; i++){
+      const h = u16[i], s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 0x1f, f = h & 0x3ff;
+      out[i] = e === 0 ? s * Math.pow(2, -14) * (f / 1024)
+             : e === 31 ? (f ? NaN : s * Infinity)
+             : s * Math.pow(2, e - 15) * (1 + f / 1024);
+    }
+    return out;
+  }
+
+  function unpackTensors(buf){
+    const hl = new DataView(buf).getUint32(0, true);
+    const head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hl)));
+    const base = 4 + hl, feeds = {};
+    for (const m of head.tensors){
+      const bytes = buf.slice(base + m.offset, base + m.offset + m.bytes);
+      let data, type = m.orig;
+      if (m.dtype === "float16") data = f16to32(new Uint16Array(bytes));
+      else if (m.dtype === "int32" && m.orig === "int64") data = BigInt64Array.from(new Int32Array(bytes), BigInt);
+      else if (m.dtype === "int32") data = new Int32Array(bytes);
+      else if (m.dtype === "float32") data = new Float32Array(bytes);
+      else if (m.dtype === "int64") data = new BigInt64Array(bytes);
+      else if (m.dtype === "bool"){ data = new Uint8Array(bytes); type = "bool"; }
+      else throw new Error("dtype " + m.dtype);
+      feeds[m.name] = new ort.Tensor(type, data, m.shape);
+    }
+    return {head, feeds};
+  }
+
+  function packOutputs(names, outs){
+    const meta = [], parts = []; let off = 0;
+    for (const n of names){
+      const t = outs[n];
+      const dtype = t.type === "float32" ? "float32" : t.type === "int64" ? "int64" : t.type === "int32" ? "int32" : t.type;
+      const bytes = new Uint8Array(t.data.buffer, t.data.byteOffset, t.data.byteLength).slice();
+      meta.push({name: n, dtype, shape: t.dims, offset: off, bytes: bytes.length});
+      parts.push(bytes); off += bytes.length;
+    }
+    return {meta, blob: new Blob(parts)};
+  }
+
   // ---------- التسجيل المتصل ----------
-  // بنقطّع الصوت عند كل وقفة ونبعته للسيرفر يحلله وانت لسه بتقرأ
-  let actx = null, proc = null, srcNode = null;
+  // بنقطّع الصوت عند كل وقفة، وننضّفه، ونحلله وانت لسه بتقرأ
+  let actx = null, proc = null, srcNode = null, hpNode = null;
   let segBuf = [], segLen = 0, voiced = false, silentMs = 0, noise = 0.01;
-  let sid = "", segIdx = 0, uploads = [], startAt = 0, recSec = 0;
+  let sid = "", segIdx = 0, startAt = 0, segPcm = [];
+  let jobs = [], working = false, jobsDone = 0, jobsTotal = 0, jobErrors = 0, clientMs = 0, serverMs = 0;
 
   function downsample(f32, from){
     const ratio = from / 16000, n = Math.floor(f32.length / ratio), out = new Float32Array(n);
@@ -262,6 +328,23 @@
       out[i] = sum / Math.max(1, b - a);
     }
     return out;
+  }
+
+  // تنضيف المقطع: قص السكوت + شيل الإزاحة + توحيد مستوى الصوت
+  function cleanPcm(x){
+    let mean = 0; for (const v of x) mean += v; mean /= x.length || 1;
+    const win = 320, th = Math.max(0.01, noise * 2.5);
+    let a = 0, z = x.length;
+    const rmsAt = i => { let s2 = 0; for (let k = i; k < Math.min(x.length, i + win); k++){ const v = x[k] - mean; s2 += v * v; } return Math.sqrt(s2 / win); };
+    while (a < x.length - win && rmsAt(a) < th) a += win;
+    while (z > a + win && rmsAt(z - win) < th) z -= win;
+    a = Math.max(0, a - 3200); z = Math.min(x.length, z + 3200);          // 0.2 ثانية هامش
+    const y = new Float32Array(z - a);
+    let peak = 0;
+    for (let i = 0; i < y.length; i++){ y[i] = x[a + i] - mean; peak = Math.max(peak, Math.abs(y[i])); }
+    const g = peak > 0.001 ? Math.min(8, 0.8 / peak) : 1;
+    for (let i = 0; i < y.length; i++) y[i] *= g;
+    return y;
   }
 
   function wav16(samples, sr){
@@ -281,20 +364,72 @@
     const all = new Float32Array(segLen); let o = 0;
     for (const c of segBuf){ all.set(c, o); o += c.length; }
     segBuf = []; segLen = 0; voiced = false; silentMs = 0;
-    if (all.length < actx.sampleRate * 0.6) return;
-    const pcm = downsample(all, actx.sampleRate);
-    const fd = new FormData();
-    fd.append("audio", wav16(pcm, 16000), "seg.wav");
-    fd.append("sid", sid); fd.append("idx", segIdx++);
-    const up = fetch("/hear", {method: "POST", body: fd}).then(r => r.json()).catch(() => ({error: "net"}));
-    uploads.push(up);
-    up.then(() => updateProgress());
+    if (all.length < actx.sampleRate * 0.5) return;
+    const pcm = cleanPcm(downsample(all, actx.sampleRate));
+    if (pcm.length < 16000 * 0.4) return;
+    const i = segIdx++;
+    segPcm[i] = pcm;
+    addJob({kind: "seg", i, j: -1});
   }
 
-  let doneUploads = 0;
-  function updateProgress(){
-    doneUploads++;
-    if (live) $("status").textContent = `يسمعك... (اتحلل ${ar(doneUploads)} من ${ar(uploads.length)} مقطع)`;
+  function addJob(job){ jobs.push(job); jobsTotal++; pump(); }
+
+  async function pump(){
+    if (working) return;
+    working = true;
+    while (jobs.length){
+      const job = jobs.shift();
+      try{ await runJob(job); }
+      catch(e){
+        jobErrors++;
+        try{ await serverJob(job); jobErrors--; }catch(e2){ $("err").textContent = "مقطع فشل: " + e2; $("dev").hidden = false; }
+      }
+      jobsDone++;
+      showProgress();
+    }
+    working = false;
+    if (drainWaiter){ const f = drainWaiter; drainWaiter = null; f(); }
+  }
+  let drainWaiter = null;
+  const drained = () => new Promise(r => { if (!working && !jobs.length) r(); else drainWaiter = r; });
+
+  function jobForm(job){
+    const fd = new FormData();
+    fd.append("sid", sid); fd.append("kind", job.kind); fd.append("i", job.i); fd.append("j", job.j);
+    if (job.kind === "seg") fd.append("audio", wav16(segPcm[job.i], 16000), "seg.wav");
+    return fd;
+  }
+
+  async function runJob(job){
+    if (ortState !== "ready") return serverJob(job);
+    const r = await fetch("/prep", {method: "POST", body: jobForm(job)});
+    if (!r.ok || !(r.headers.get("content-type") || "").includes("octet")){
+      const j = await r.json().catch(() => ({})); throw new Error(j.details || j.error || r.status);
+    }
+    const {head, feeds} = unpackTensors(await r.arrayBuffer());
+    const t0 = performance.now();
+    const outs = await ortSess.run(feeds);
+    clientMs += performance.now() - t0;
+    const {meta, blob} = packOutputs(head.outputs, outs);
+    const fd = new FormData();
+    fd.append("token", head.token); fd.append("meta", JSON.stringify(meta)); fd.append("data", blob, "out.bin");
+    const r2 = await fetch("/fin", {method: "POST", body: fd});
+    const j2 = await r2.json();
+    if (j2.error) throw new Error(j2.details || j2.error);
+    serverMs += (head.ms || 0) + (j2.ms || 0);
+  }
+
+  async function serverJob(job){
+    const r = await fetch("/hear", {method: "POST", body: jobForm(job)});
+    const j = await r.json();
+    if (j.error) throw new Error(j.details || j.error);
+    serverMs += j.ms || 0;
+  }
+
+  function showProgress(){
+    const where = ortState === "ready" ? "على موبايلك" : "على السيرفر";
+    if (live) $("status").textContent = `يسمعك... حلّلت ${ar(jobsDone)} من ${ar(jobsTotal)} (${where})`;
+    $("err").textContent = `مقاطع: ${segIdx} · وقت الموبايل: ${Math.round(clientMs)}ms · وقت السيرفر: ${serverMs}ms · أخطاء: ${jobErrors}`;
   }
 
   function onAudio(e){
@@ -302,35 +437,45 @@
     const d = e.inputBuffer.getChannelData(0);
     let sum = 0; for (let i = 0; i < d.length; i++) sum += d[i] * d[i];
     const rms = Math.sqrt(sum / d.length), ms = d.length / actx.sampleRate * 1000;
-    const th = Math.max(0.012, noise * 3);
+    const th = Math.max(0.01, noise * 3);
     if (rms > th){ voiced = true; silentMs = 0; }
     else { silentMs += ms; noise = noise * 0.95 + rms * 0.05; }
     if (voiced || segLen){ segBuf.push(new Float32Array(d)); segLen += d.length; }
     else return;
     const segSec = segLen / actx.sampleRate;
-    recSec += ms / 1000;
-    if (!voiced && segSec > 1.2){ segBuf = []; segLen = 0; return; }       // سكوت بس
-    if (voiced && silentMs >= 650 && segSec >= 1.2) cutSegment();         // وقفة بعد كلام
-    else if (segSec >= 24 && silentMs >= 200) cutSegment();               // مقطع طويل: اقطع عند أقرب نَفَس
-    else if (segSec >= 28) cutSegment();
+    if (!voiced && segSec > 1.0){ segBuf = []; segLen = 0; return; }       // سكوت بس
+    if (voiced && silentMs >= 450 && segSec >= 1.0) cutSegment();         // وقفة بعد كلام
+    else if (segSec >= 22 && silentMs >= 150) cutSegment();               // مقطع طويل: اقطع عند أقرب نَفَس
+    else if (segSec >= 27) cutSegment();
   }
 
   async function startLive(){
     if (!verses.length) return;
     try{
-      stream = await navigator.mediaDevices.getUserMedia({audio: {noiseSuppression: true, echoCancellation: true, channelCount: 1}});
+      stream = await navigator.mediaDevices.getUserMedia({audio: {
+        noiseSuppression: true, echoCancellation: true, autoGainControl: true, channelCount: 1}});
     }catch(e){ $("status").textContent = "لازم تسمح للصفحة تستخدم المايك"; return; }
     stopReview();
     speechSynthesis.cancel();
     clearAll();
+    sid = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    startAt = cur;
+    const fd = new FormData(); fd.append("sid", sid); fd.append("page_no", pageNo); fd.append("start", startAt);
+    try{
+      const r = await fetch("/begin", {method: "POST", body: fd}); const j = await r.json();
+      if (j.error) throw new Error(j.error);
+    }catch(e){
+      stream.getTracks().forEach(t => t.stop());
+      $("status").textContent = "السيرفر لسه بيصحى، استنى دقيقة وجرّب تاني"; return;
+    }
     actx = new (window.AudioContext || window.webkitAudioContext)();
     srcNode = actx.createMediaStreamSource(stream);
+    hpNode = actx.createBiquadFilter(); hpNode.type = "highpass"; hpNode.frequency.value = 80;   // شيل الهمهمة
     proc = actx.createScriptProcessor(4096, 1, 1);
     proc.onaudioprocess = onAudio;
-    srcNode.connect(proc); proc.connect(actx.destination);
-    sid = Math.random().toString(36).slice(2) + Date.now().toString(36);
-    segIdx = 0; uploads = []; doneUploads = 0; segBuf = []; segLen = 0; voiced = false; silentMs = 0; noise = 0.01; recSec = 0;
-    startAt = cur;
+    srcNode.connect(hpNode); hpNode.connect(proc); proc.connect(actx.destination);
+    segIdx = 0; segPcm = []; jobs = []; jobsDone = 0; jobsTotal = 0; jobErrors = 0; clientMs = 0; serverMs = 0;
+    segBuf = []; segLen = 0; voiced = false; silentMs = 0; noise = 0.01;
     live = true;
     $("rec").classList.add("on"); $("rec").textContent = "خلصت";
     $("status").textContent = "يسمعك... اقرأ الصفحة، وقف لحظة في آخر كل آية";
@@ -340,7 +485,7 @@
 
   function stopMic(){
     live = false;
-    try{ proc && (proc.onaudioprocess = null); srcNode && srcNode.disconnect(); proc && proc.disconnect(); }catch(e){}
+    try{ proc && (proc.onaudioprocess = null); srcNode && srcNode.disconnect(); hpNode && hpNode.disconnect(); proc && proc.disconnect(); }catch(e){}
     if (stream) stream.getTracks().forEach(t => t.stop());
     try{ actx && actx.close(); }catch(e){}
     $("rec").classList.remove("on"); $("rec").textContent = "ابدأ";
@@ -349,17 +494,16 @@
   async function finish(){
     if (voiced || segLen) cutSegment();
     stopMic();
-    if (!uploads.length){ $("status").textContent = "ماسمعتش صوت، جرّب تاني"; return; }
+    if (!segIdx){ $("status").textContent = "ماسمعتش صوت، جرّب تاني"; return; }
+    $("status").textContent = jobs.length ? `بيخلّص آخر ${ar(jobs.length)} مقطع...` : "يراجع الصفحة...";
+    await drained();
     $("status").textContent = "يراجع الصفحة...";
-    const res = await Promise.all(uploads);
-    const bad = res.find(r => r.error);
-    if (bad && bad.details){ $("err").textContent = bad.details; $("dev").hidden = false; }
-    const fd = new FormData();
-    fd.append("sid", sid); fd.append("page_no", pageNo); fd.append("start", startAt);
+    const fd = new FormData(); fd.append("sid", sid);
     try{
       const r = await fetch("/review", {method: "POST", body: fd});
       const j = await r.json();
       if (j.error){ $("status").textContent = j.error; $("err").textContent = j.details || ""; $("dev").hidden = false; return; }
+      $("err").textContent += `\nمراجعة: ${j.stats.review_ms}ms · اتحلل ${j.stats.analysed} من ${j.stats.segments}`;
       showReview(j);
     }catch(e){ $("status").textContent = "السيرفر مش بيرد، جرّب تاني"; }
   }
@@ -402,9 +546,10 @@
       read++;
       const el = vEl(vr.i), v = verses[vr.i];
       const spans = el.querySelectorAll(".w");
-      const map = mapWords(spans, v.words, vr.words);
+      const map = vr.words.length === v.words.length ? vr.words.map((_, n) => n) : mapWords(spans, v.words, vr.words);
       let has = false;
       vr.words.forEach((d, n) => {
+        if (d.unread){ has = true; return; }
         if (d.ok && !d.notes.length) return;
         has = true;
         const sp = spans[map[n]];
@@ -479,6 +624,7 @@
   let saved = 1;
   try{ saved = +localStorage.getItem("muallem_page") || 1; }catch(e){}
   loadPage(saved);
+  loadModel();
 }
 </script>
 </body>
