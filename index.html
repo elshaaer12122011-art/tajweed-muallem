@@ -405,7 +405,7 @@
     const rmsAt = i => { let s2 = 0; for (let k = i; k < Math.min(x.length, i + win); k++){ const v = x[k] - mean; s2 += v * v; } return Math.sqrt(s2 / win); };
     while (a < x.length - win && rmsAt(a) < th) a += win;
     while (z > a + win && rmsAt(z - win) < th) z -= win;
-    a = Math.max(0, a - 5600); z = Math.min(x.length, z + 4000);          // هامش 0.35 ثانية قبل و0.25 بعد
+    a = Math.max(0, a - 5600); z = Math.min(x.length, z + 6400);          // هامش 0.35 ثانية قبل و0.4 بعد (هاء الوقف)
     const y = new Float32Array(z - a);
     let peak = 0;
     for (let i = 0; i < y.length; i++){ y[i] = x[a + i] - mean; peak = Math.max(peak, Math.abs(y[i])); }
@@ -544,7 +544,7 @@
   function showProgress(){
     const where = ortState === "ready" ? "على موبايلك" : "على السيرفر";
     if (live) $("status").textContent = `يسمعك... حلّلت ${ar(jobsDone)} من ${ar(jobsTotal)} (${where})`;
-    $("err").textContent = `${ortInfo} · تسجيل: ${captureMode}\nمقاطع: ${segIdx} · وقت الموبايل: ${Math.round(clientMs)}ms · وقت السيرفر: ${serverMs}ms · أخطاء: ${jobErrors}`;
+    $("err").textContent = `${ortInfo} · تسجيل: ${captureMode} · فلتر الدوشة: مقفول\nمقاطع: ${segIdx} · وقت الموبايل: ${Math.round(clientMs)}ms · وقت السيرفر: ${serverMs}ms · أخطاء: ${jobErrors}`;
   }
 
   function onAudio(d){
@@ -583,9 +583,10 @@
   async function startLive(){
     if (!verses.length) return;
     try{
-      // نفس إعدادات الميكروفون اللي الموديل سمع بيها صح
+      // فلتر "إزالة الدوشة" بتاع الموبايل بيمسح الحروف الهامسة (زي الهاء) والغنة، فبنقفله.
+      // التسجيل بقى في خيط منفصل، فمفيش تقطيع.
       stream = await navigator.mediaDevices.getUserMedia({audio: {
-        noiseSuppression: true, echoCancellation: true, autoGainControl: true, channelCount: 1}});
+        noiseSuppression: false, echoCancellation: false, autoGainControl: false, channelCount: 1}});
     }catch(e){ $("status").textContent = "لازم تسمح للصفحة تستخدم المايك"; return; }
     stopReview();
     speechSynthesis.cancel();

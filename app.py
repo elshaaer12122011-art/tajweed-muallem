@@ -25,6 +25,9 @@ import imam  # noqa: E402               محرك الأحكام
 from quran_transcript import Aya  # noqa: E402
 
 MAX_SECONDS = 30
+# أقل درجة ثقة علشان المحرك يقول "غلطة" (الافتراضي 0.3 / 0.7 كان حساس زيادة على أصوات حقيقية)
+MIN_PROB = 0.5
+MIN_PROB_JALI = 0.85
 app = FastAPI(title="Tajweed Muallem")
 
 
@@ -153,7 +156,7 @@ async def check(audio: UploadFile = File(...), sura: int = Form(...), aya: int =
         ref = imam.recited(words, heard, riwaya="hafs")
         results = imam.listen(
             ref, heard, heard_probs=probs, heard_times=times,
-            min_prob=0.3, min_prob_jali=0.7, langs=("ar",),
+            min_prob=MIN_PROB, min_prob_jali=MIN_PROB_JALI, langs=("ar",),
         )
 
         data, spoken = [], []
@@ -467,6 +470,24 @@ _SOFT_ONSET = set("ءأإآاٱ")
 _HARAKAT = re.compile(r"[ً-ْٰ۟-ۭـ]")
 
 
+def _glottal_fix(res):
+    """"زيادة: ء" لوحدها غالبًا وقفة حنجرة طبيعية بين الحروف، مش غلطة في القراءة."""
+    out = []
+    for d in res:
+        keep = []
+        for n in d["notes"]:
+            m = _EXTRA_RE.match(n)
+            if m and _HARAKAT.sub("", m.group(1)).replace(" ", "") in ("ء", "ا", "أ", "إ"):
+                continue
+            keep.append(n)
+        if len(keep) != len(d["notes"]):
+            d = dict(d, notes=keep)
+            if not keep and not d["ok"] and not d["madd"]:
+                d["ok"] = True
+        out.append(d)
+    return out
+
+
 def _onset_fix(res):
     """همزة أول المقطع ساعات بتطلع ضعيفة فالموديل مايسمعهاش؛ مانحسبهاش غلط."""
     if not res:
@@ -533,9 +554,9 @@ def _run(words, h):
     ref = imam.recited(words, heard, riwaya="hafs")
     res = [_fmt(w) for w in imam.listen(
         ref, heard, heard_probs=probs, heard_times=times,
-        min_prob=0.3, min_prob_jali=0.7, langs=("ar",),
+        min_prob=MIN_PROB, min_prob_jali=MIN_PROB_JALI, langs=("ar",),
     )]
-    res = _onset_fix(_bleed_fix(res))
+    res = _glottal_fix(_onset_fix(_bleed_fix(res)))
     # النقط: كلمة صح = 1، صح بملاحظة = نص، غلط = صفر
     # وأي كلام زيادة أو ناقص بيتخصم على قد طوله، علشان المقطع مايتمدّش على كلام مش فيه
     pts = sum(1 if d["ok"] and not d["notes"] else 0.5 if d["ok"] else 0 for d in res)
