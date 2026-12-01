@@ -13,7 +13,7 @@ import wave
 
 import numpy as np
 from fastapi import FastAPI, File, Form, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.environ.get("MODEL_DIR", "/model")
@@ -26,6 +26,20 @@ from quran_transcript import Aya  # noqa: E402
 
 MAX_SECONDS = 30
 app = FastAPI(title="Tajweed Muallem")
+
+
+@app.middleware("http")
+async def _isolation_headers(request, call_next):
+    # لازمين علشان المتصفح يسمح للموديل يشتغل على كذا معالج في نفس الوقت
+    resp = await call_next(request)
+    resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    resp.headers["Cross-Origin-Embedder-Policy"] = "credentialless"
+    return resp
+
+
+@app.head("/")
+def home_head():
+    return Response(status_code=200)
 
 
 def tr(d):
@@ -379,7 +393,10 @@ def _store(s, kind, i, j, h):
             s["pending_pairs"].discard((i, j))
         else:
             s["segs"][i] = h
-        _step(s, final=False)
+        try:
+            _step(s, final=False)
+        except Exception:
+            traceback.print_exc()  # المقطع اتخزّن؛ المطابقة هتكمّل في المراجعة
 
 
 # ---------- 2) فك مخرجات الموديل اللي اتشغّل على الموبايل ----------
@@ -495,6 +512,20 @@ def _bleed_fix(res):
 
 def _letters(t):
     return len(_HARAKAT.sub("", t).replace(" ", ""))
+
+
+def _run_span(W, st, e, h):
+    """يشغّل محرك التجويد على الكلمات st..e. لو وقع، يجرّب حدود قريبة؛ ولو برضه وقع، يسيب الكلمات من غير حكم."""
+    for a, b in ((st, e), (st, e - 1), (st, e + 1), (st + 1, e), (st, e - 2)):
+        if a < 0 or b > len(W) or b - a < 1:
+            continue
+        try:
+            sc, res = _run([x[2] for x in W[a:b]], h)
+            return sc, res, a, b
+        except Exception:
+            traceback.print_exc()
+    res = [{"word": x[2], "ok": True, "madd": [], "notes": [], "unchecked": True} for x in W[st:e]]
+    return 0.5, res, st, e
 
 
 def _run(words, h):
@@ -674,7 +705,11 @@ def _repair_gaps(s):
             if best:
                 sm1, i, ns, ne = best
                 h = s["segs"][i]
-                nsc, res = _run([x[2] for x in W[ns:ne]], h)
+                try:
+                    nsc, res = _run([x[2] for x in W[ns:ne]], h)
+                except Exception:
+                    traceback.print_exc()
+                    continue
                 seg_sec = len(s["samples"][i]) / SR
                 tot = max(1, sum(x[3] for x in W[ns:ne]))
                 cum = 0
@@ -774,7 +809,7 @@ def _step(s, final):
         if not found or found[0] < 0.4:
             continue  # كحة أو كلام مش من الصفحة
         sim, st, e = found
-        sc, res = _run([x[2] for x in W[st:e]], h)
+        sc, res, st, e = _run_span(W, st, e, h)
         s.setdefault("spans", {})[i] = (st, e, sc, sim)
         s["w"] = e
         # مكان كل كلمة في تسجيلك (تقريبي بعدد الحروف)، علشان نسمّعك قراءتك
@@ -829,7 +864,10 @@ def review(sid: str = Form(...)):
         return JSONResponse({"error": "الجلسة انتهت، ابدأ تاني"}, status_code=400)
     try:
         with s["lock"]:
-            _step(s, final=True)
+            try:
+                _step(s, final=True)
+            except Exception:
+                traceback.print_exc()
         result, errors = [], 0
         for k in range(len(s["verses"])):
             r = s["out"].get(k)
@@ -851,8 +889,7 @@ def review(sid: str = Form(...)):
         stats = dict(s["stats"], review_ms=int((time.time() - t0) * 1000),
                      segments=len(s["samples"]), analysed=len(s["segs"]),
                      ratio=0, segs=dbg)
-        with SESS_LOCK:
-            SESS.pop(sid, None)
+        # الجلسة بتفضل 30 دقيقة (ممكن تتراجع تاني لو مقطع اتأخر)
         return {"page": s["page_no"], "errors": errors, "verses": result, "stats": stats}
     except Exception as e:
         err = "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]

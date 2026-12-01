@@ -6,7 +6,7 @@
 <title>المعلّم - تصحيح التجويد</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Amiri+Quran&family=Amiri:wght@400;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Amiri+Quran&family=Amiri:wght@400;700&display=swap" rel="stylesheet" crossorigin="anonymous">
 <style>
   :root{--paper:#fdf6e3;--frame:#1f5c3a;--gold:#b8913a;--ink:#1a1a1a;--bg:#ece4cf;
         --cur:#fff1b8;--g:#1b5e20;--r:#c62828;--o:#e65100}
@@ -65,7 +65,7 @@
   .copy{min-height:40px;padding:0 14px;border-radius:8px;border:1px solid var(--frame);background:var(--frame);color:#fff;font:700 15px Amiri,system-ui;margin:4px 0}
   pre{white-space:pre-wrap;direction:ltr;text-align:left;max-height:160px;overflow:auto;font-size:11px}
 </style>
-<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js" crossorigin="anonymous"></script>
 </head>
 <body>
 <div class="top">
@@ -277,8 +277,13 @@
     const r = await fetch("/model.onnx?variant=" + variant);
     if (!r.ok) throw new Error(variant + " http " + r.status);
     const buf = await r.arrayBuffer();
-    const sess = await ort.InferenceSession.create(buf, {executionProviders: ["wasm"]});
-    ortInfo = `موديل ${variant} ${(buf.byteLength / 1e6).toFixed(1)}MB في ${Math.round(performance.now() - t0)}ms`;
+    let sess;
+    try{ sess = await ort.InferenceSession.create(buf, {executionProviders: ["wasm"]}); }
+    catch(e){
+      if (ort.env.wasm.numThreads > 1){ ort.env.wasm.numThreads = 1; sess = await ort.InferenceSession.create(buf, {executionProviders: ["wasm"]}); }
+      else throw e;
+    }
+    ortInfo = `موديل ${variant} ${(buf.byteLength / 1e6).toFixed(1)}MB · ${ort.env.wasm.numThreads} معالج · ${Math.round(performance.now() - t0)}ms`;
     return sess;
   }
   let forceServer = false;
@@ -339,13 +344,37 @@
     return {head, feeds};
   }
 
+  const _f32 = new Float32Array(1), _u32 = new Uint32Array(_f32.buffer);
+  function f32to16(x){
+    const out = new Uint16Array(x.length);
+    for (let i = 0; i < x.length; i++){
+      _f32[0] = x[i]; const b = _u32[0];
+      const sgn = (b >>> 16) & 0x8000, e = ((b >>> 23) & 0xff) - 127 + 15, m = b & 0x7fffff;
+      if (((b >>> 23) & 0xff) === 0xff){ out[i] = sgn | 0x7c00 | (m ? 0x200 : 0); continue; }   // NaN / Inf
+      if (e >= 31){ out[i] = sgn | 0x7c00; continue; }                                          // أكبر من المدى
+      if (e <= 0){
+        if (e < -10){ out[i] = sgn; continue; }
+        const mm = (m | 0x800000), sh = 14 - e;
+        const r = (mm >> sh) + (((mm >> (sh - 1)) & 1) && ((mm & ((1 << (sh - 1)) - 1)) || ((mm >> sh) & 1)) ? 1 : 0);
+        out[i] = sgn | r; continue;
+      }
+      // تقريب لأقرب زوجي، والـ carry بيتجمع على الأس (علشان 7.9999 تبقى 8 مش 4)
+      const r = (m >> 13) + (((m >> 12) & 1) && ((m & 0xfff) || ((m >> 13) & 1)) ? 1 : 0);
+      out[i] = sgn | ((e << 10) + r);
+    }
+    return out;
+  }
   function packOutputs(names, outs){
     const meta = [], parts = []; let off = 0;
     for (const n of names){
       const t = outs[n];
-      const dtype = t.type === "float32" ? "float32" : t.type === "int64" ? "int64" : t.type === "int32" ? "int32" : t.type;
-      const bytes = new Uint8Array(t.data.buffer, t.data.byteOffset, t.data.byteLength).slice();
-      meta.push({name: n, dtype, shape: t.dims, offset: off, bytes: bytes.length});
+      let dtype = t.type === "float32" ? "float32" : t.type === "int64" ? "int64" : t.type === "int32" ? "int32" : t.type;
+      let bytes, orig;
+      if (dtype === "float32"){
+        const half = f32to16(t.data);
+        bytes = new Uint8Array(half.buffer); dtype = "float16"; orig = "float32";
+      } else bytes = new Uint8Array(t.data.buffer, t.data.byteOffset, t.data.byteLength).slice();
+      meta.push({name: n, dtype, orig, shape: t.dims, offset: off, bytes: bytes.length});
       parts.push(bytes); off += bytes.length;
     }
     return {meta, blob: new Blob(parts)};
@@ -407,7 +436,7 @@
     if (pcm.length < 16000 * 0.4) return;
     const i = segIdx++;
     segPcm[i] = pcm;
-    addJob({kind: "seg", i, j: -1});
+    addJob({kind: "seg", i, j: -1, sid, pcm});
   }
 
   function addJob(job){ jobs.push(job); jobsTotal++; pump(); }
@@ -433,8 +462,8 @@
 
   function jobForm(job){
     const fd = new FormData();
-    fd.append("sid", sid); fd.append("kind", job.kind); fd.append("i", job.i); fd.append("j", job.j);
-    if (job.kind === "seg") fd.append("audio", wav16(segPcm[job.i], 16000), "seg.wav");
+    fd.append("sid", job.sid); fd.append("kind", job.kind); fd.append("i", job.i); fd.append("j", job.j);
+    if (job.kind === "seg") fd.append("audio", wav16(job.pcm, 16000), "seg.wav");
     return fd;
   }
 
@@ -597,14 +626,28 @@
     $("rec").classList.remove("on"); $("rec").textContent = "ابدأ";
   }
 
+  let finishing = false, reviewPcm = [];
+  function lockButton(on){
+    finishing = on;
+    $("rec").disabled = on;
+    $("rec").style.opacity = on ? 0.5 : 1;
+    if (on) $("rec").textContent = "استنى";
+  }
   async function finish(){
     if (voiced || segLen) cutSegment();
+    const mySid = sid;          // المراجعة دي للتسجيل ده بس
+    reviewPcm = segPcm;         // صوتك في التسجيل ده (علشان "قراءتك")
     stopMic();
+    lockButton(true);
+    try{ await finishReview(mySid); }
+    finally{ lockButton(false); $("rec").textContent = "ابدأ"; }
+  }
+  async function finishReview(mySid){
     if (!segIdx){ $("status").textContent = "ماسمعتش صوت، جرّب تاني"; return; }
     $("status").textContent = jobs.length ? `بيخلّص آخر ${ar(jobs.length)} مقطع...` : "يراجع الصفحة...";
     await drained();
     $("status").textContent = "يراجع الصفحة...";
-    const fd = new FormData(); fd.append("sid", sid);
+    const fd = new FormData(); fd.append("sid", mySid);
     try{
       const r = await fetch("/review", {method: "POST", body: fd});
       const j = await r.json();
@@ -709,7 +752,7 @@
   let pctx = null, playingSrc = null;
   function playMine(e){
     return new Promise(res => {
-      const d = e.d, pcm = d.seg != null && segPcm[d.seg];
+      const d = e.d, pcm = d.seg != null && reviewPcm[d.seg];
       if (!pcm || !d.t){ res(); return; }
       try{
         pctx = pctx || new (window.AudioContext || window.webkitAudioContext)();
@@ -789,7 +832,7 @@
 
   // ---------- التحكم ----------
   const stopAll = () => { if (live) stopMic(); stopReview(); $("list").innerHTML = ""; $("cmp").hidden = true; };
-  $("rec").addEventListener("click", () => live ? finish() : startLive());
+  $("rec").addEventListener("click", () => { if (finishing) return; live ? finish() : startLive(); });
   $("prev").addEventListener("click", () => { stopAll(); loadPage(pageNo - 1); });
   $("nextp").addEventListener("click", () => { stopAll(); loadPage(pageNo + 1); });
   $("pg").addEventListener("change", () => { stopAll(); loadPage(+$("pg").value); });
