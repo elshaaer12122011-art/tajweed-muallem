@@ -520,7 +520,8 @@
       const r = await fetch("/review", {method: "POST", body: fd});
       const j = await r.json();
       if (j.error){ $("status").textContent = j.error; $("err").textContent = j.details || ""; $("dev").hidden = false; return; }
-      $("err").textContent += `\nمراجعة: ${j.stats.review_ms}ms · اتحلل ${j.stats.analysed} من ${j.stats.segments}`;
+      $("err").textContent += `\nمراجعة: ${j.stats.review_ms}ms · اتحلل ${j.stats.analysed} من ${j.stats.segments} · نسبة: ${j.stats.ratio}\n` +
+        (j.stats.segs || []).map(g => `#${g.seg} ${g.sec}s → ${g.span ? g.span.join(" ← ") : "—"} (${g.score ?? "-"})  ${g.heard}`).join("\n");
       showReview(j);
     }catch(e){ $("status").textContent = "السيرفر مش بيرد، جرّب تاني"; }
   }

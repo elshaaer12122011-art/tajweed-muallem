@@ -544,11 +544,23 @@ def _ends_for(s, st, est):
     return sorted(out, key=lambda e: abs(e - e_est))[:9]
 
 
+RATIOS = (0.45, 0.65, 0.9, 1.2, 1.6, 2.1, 2.8)
+
+
 def _try(s, st, h, bias):
     W, ends = _stream(s)
-    est = _heard_letters(h) * s.setdefault("ratio", 1.0)
+    hl = _heard_letters(h)
+    if s.get("calibrated"):
+        cand = _ends_for(s, st, hl * s["ratio"])
+    else:
+        # لسه مانعرفش الموديل بيكتب الصوت بحروف أكتر ولا أقل من المصحف: نجرّب كل النسب
+        cand = []
+        for r in RATIOS:
+            for e in _ends_for(s, st, hl / r)[:4]:
+                if e not in cand:
+                    cand.append(e)
     best = None
-    for e in _ends_for(s, st, est):
+    for e in cand:
         sc, res = _run([x[2] for x in W[st:e]], h)
         sc += bias + (0.02 if e in ends else 0)
         if best is None or sc > best[0]:
@@ -556,6 +568,61 @@ def _try(s, st, h, bias):
         if best[0] >= 0.99 + bias:
             break  # لقينا تطابق شبه كامل، مفيش داعي نجرّب أكتر
     return best
+
+
+def _repair_gaps(s):
+    """كلمات ماتغطّتش بين مقطعين: نجرّب نمد المقطع اللي قبلها أو اللي بعدها عليها."""
+    W, ends = _stream(s)
+    spans = s.get("spans", {})
+    if not spans:
+        return
+    for _ in range(3):
+        covered = s["words_out"]
+        if not covered:
+            return
+        lo, hi = min(covered), max(covered)
+        gaps, n = [], lo
+        while n <= hi:
+            if n not in covered:
+                g0 = n
+                while n <= hi and n not in covered:
+                    n += 1
+                gaps.append((g0, n))
+            n += 1
+        if not gaps:
+            return
+        fixed = False
+        for g0, g1 in gaps:
+            best = None
+            for i, (st, e, sc) in spans.items():
+                h = s["segs"].get(i)
+                if h is None:
+                    continue
+                if e == g0:      # المقطع اللي قبل الفجوة: نمد آخره
+                    ns, ne = st, g1
+                elif st == g1:   # المقطع اللي بعد الفجوة: نمد أوله
+                    ns, ne = g0, e
+                else:
+                    continue
+                if ne - ns > 80:
+                    continue
+                nsc, res = _run([x[2] for x in W[ns:ne]], h)
+                if nsc >= sc - 0.12 and (best is None or nsc > best[0]):
+                    best = (nsc, i, ns, ne, res)
+            if best:
+                nsc, i, ns, ne, res = best
+                seg_sec = len(s["samples"][i]) / SR
+                tot = max(1, sum(x[3] for x in W[ns:ne]))
+                cum = 0
+                for k, d in enumerate(res[: ne - ns]):
+                    t0 = seg_sec * cum / tot
+                    cum += W[ns + k][3]
+                    s["words_out"][ns + k] = dict(d, seg=i, t=[round(max(0.0, t0 - 0.15), 2),
+                                                             round(min(seg_sec, seg_sec * cum / tot + 0.15), 2)])
+                spans[i] = (ns, ne, nsc)
+                fixed = True
+        if not fixed:
+            return
 
 
 def _step(s, final):
@@ -625,10 +692,16 @@ def _step(s, final):
                 if k < e:
                     s["words_out"][k] = dict(d, seg=i, t=tpos[k])
                     k += 1
-        if sc >= 0.9:
-            span = sum(x[3] for x in W[st:e])
-            s["ratio"] = 0.8 * s["ratio"] + 0.2 * (span / _heard_letters(h))
+        span = sum(x[3] for x in W[st:e])
+        r_now = span / _heard_letters(h)
+        if not s.get("calibrated") and sc >= 0.8 and e - st >= 3:
+            s["ratio"], s["calibrated"] = r_now, True
+        elif s.get("calibrated") and sc >= 0.85:
+            s["ratio"] = 0.7 * s["ratio"] + 0.3 * r_now
+        s.setdefault("spans", {})[i] = (st, e, sc)
         s["w"] = max(s["w"], e) if st >= s["w"] - 3 else e
+    if final:
+        _repair_gaps(s)
     # تجميع النتايج لكل آية
     out = {}
     covered = sorted(s["words_out"])
@@ -668,8 +741,19 @@ def review(sid: str = Form(...)):
                 continue
             errors += sum(1 for d in r if not d.get("unread") and (not d["ok"] or d["notes"]))
             result.append({"i": k, "read": True, "words": r})
+        W, _ = _stream(s)
+        lab = lambda n: f'{W[n][0]}:{W[n][1]}' if n < len(W) else "end"
+        dbg = []
+        for i in sorted(s["samples"]):
+            sp = s.get("spans", {}).get(i)
+            h = s["segs"].get(i)
+            heard = "" if h is None else (h[0] if isinstance(h[0], str) else " ".join(map(str, h[0])))
+            dbg.append({"seg": i, "sec": round(len(s["samples"][i]) / SR, 1),
+                        "span": None if not sp else [lab(sp[0]), lab(sp[1] - 1)],
+                        "score": None if not sp else round(sp[2], 2), "heard": heard[:80]})
         stats = dict(s["stats"], review_ms=int((time.time() - t0) * 1000),
-                     segments=len(s["samples"]), analysed=len(s["segs"]))
+                     segments=len(s["samples"]), analysed=len(s["segs"]),
+                     ratio=round(s.get("ratio", 1.0), 2), segs=dbg)
         with SESS_LOCK:
             SESS.pop(sid, None)
         return {"page": s["page_no"], "errors": errors, "verses": result, "stats": stats}
